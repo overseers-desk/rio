@@ -59,6 +59,8 @@ impl PrivateMode {
             9 => Self::Named(NamedPrivateMode::ReportX10MouseClicks),
             12 => Self::Named(NamedPrivateMode::BlinkingCursor),
             25 => Self::Named(NamedPrivateMode::ShowCursor),
+            45 => Self::Named(NamedPrivateMode::ReverseWrapInline),
+            69 => Self::Named(NamedPrivateMode::LeftRightMargin),
             1000 => Self::Named(NamedPrivateMode::ReportMouseClicks),
             1002 => Self::Named(NamedPrivateMode::ReportCellMouseMotion),
             1003 => Self::Named(NamedPrivateMode::ReportAllMouseMotion),
@@ -67,6 +69,7 @@ impl PrivateMode {
             1006 => Self::Named(NamedPrivateMode::SgrMouse),
             1007 => Self::Named(NamedPrivateMode::AlternateScroll),
             1042 => Self::Named(NamedPrivateMode::UrgencyHints),
+            1045 => Self::Named(NamedPrivateMode::ReverseWrapExtend),
             1049 => Self::Named(NamedPrivateMode::SwapScreenAndSetRestoreCursor),
             2004 => Self::Named(NamedPrivateMode::BracketedPaste),
             2026 => Self::Named(NamedPrivateMode::SyncUpdate),
@@ -116,6 +119,19 @@ pub enum NamedPrivateMode {
     ReportX10MouseClicks = 9,
     BlinkingCursor = 12,
     ShowCursor = 25,
+    /// Reverse-wraparound, inline (xterm patch 383 onwards).
+    ///
+    /// Backspacing off the left margin moves to the right margin of the
+    /// row above, but only when that row wrapped into this one, which
+    /// keeps the movement inside the logical line a program is editing.
+    /// Requires [`Self::LineWrap`].
+    ReverseWrapInline = 45,
+    /// DECLRMM - left and right margin mode.
+    ///
+    /// While set, DECSLRM's margins bound scrolling, insertion,
+    /// deletion and autowrap; while reset the margins are the screen
+    /// edges and `CSI Pl ; Pr s` means DECSC instead of DECSLRM.
+    LeftRightMargin = 69,
     ReportMouseClicks = 1000,
     ReportCellMouseMotion = 1002,
     ReportAllMouseMotion = 1003,
@@ -124,6 +140,12 @@ pub enum NamedPrivateMode {
     SgrMouse = 1006,
     AlternateScroll = 1007,
     UrgencyHints = 1042,
+    /// Reverse-wraparound, extended (xterm patch 383 onwards).
+    ///
+    /// [`Self::ReverseWrapInline`]'s behaviour before it was narrowed:
+    /// the backwards move ignores whether the row above wrapped, and
+    /// leaving the top margin lands on the bottom one.
+    ReverseWrapExtend = 1045,
     SwapScreenAndSetRestoreCursor = 1049,
     BracketedPaste = 2004,
     /// The mode is handled automatically by [`Processor`].

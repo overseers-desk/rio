@@ -313,6 +313,13 @@ pub trait Handler {
     /// DECSTBM - Set the terminal scrolling region.
     fn set_scrolling_region(&mut self, _top: usize, _bottom: Option<usize>) {}
 
+    /// DECSLRM - Set the left and right margins.
+    ///
+    /// Shares its final byte with DECSC, which is what `CSI Pl ; Pr s`
+    /// means while DECLRMM is reset; the mode is the only thing that
+    /// tells the two apart, so the choice belongs to the handler.
+    fn set_left_right_margin(&mut self, _left: usize, _right: Option<usize>) {}
+
     /// DECKPAM - Set keypad to applications mode (ESCape instead of digits).
     fn set_keypad_application_mode(&mut self) {}
 
@@ -1494,7 +1501,15 @@ impl<U: Handler> Perform for Performer<'_, U> {
             ('S', [b'?']) => {
                 handler.graphics_attribute(next_param_or(0), next_param_or(0))
             }
-            ('s', []) => handler.save_cursor_position(),
+            ('s', []) => {
+                let left = next_param_or(1) as usize;
+                let right = params_iter
+                    .next()
+                    .map(|param| param[0] as usize)
+                    .filter(|&param| param != 0);
+
+                handler.set_left_right_margin(left, right);
+            }
             ('T', []) => handler.scroll_down(next_param_or(1) as usize),
             ('t', []) => match next_param_or(1) as usize {
                 14 => handler.text_area_size_pixels(),
