@@ -4442,8 +4442,8 @@ impl<U: EventListener> Handler for Crosswords<U> {
             ClearMode::Above => {
                 let cursor = self.grid.cursor.pos;
 
-                // If clearing more than one line.
-                if cursor.row > 1 {
+                // If there is any line above the cursor's.
+                if cursor.row > 0 {
                     // Fully clear all lines before the current line.
                     self.grid.reset_region(..cursor.row);
                 }
