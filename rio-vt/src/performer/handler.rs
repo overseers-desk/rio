@@ -271,6 +271,14 @@ pub trait Handler {
     /// Reset terminal state.
     fn reset_state(&mut self) {}
 
+    /// DECSTR - Soft terminal reset.
+    ///
+    /// Returns the modes, margins and saved cursor a program is expected
+    /// to own to their power-on values, leaving the screen contents, the
+    /// scrollback, the tab stops and the window title alone: those are
+    /// only cleared by a hard reset.
+    fn soft_reset(&mut self) {}
+
     /// Reverse Index.
     ///
     /// Move the active position to the same horizontal position on the
@@ -1440,6 +1448,7 @@ impl<U: Handler> Perform for Performer<'_, U> {
             }
             ('n', []) => handler.device_status(next_param_or(0) as usize),
             ('P', []) => handler.delete_chars(next_param_or(1) as usize),
+            ('p', [b'!']) => handler.soft_reset(),
             ('p', [b'$']) => {
                 let mode = next_param_or(0);
                 handler.report_mode(Mode::new(mode));

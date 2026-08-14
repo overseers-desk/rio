@@ -3355,6 +3355,27 @@ impl<U: EventListener> Handler for Crosswords<U> {
     }
 
     #[inline]
+    fn soft_reset(&mut self) {
+        trace!("Soft reset (DECSTR)");
+
+        // DEC STD 070's DECSTR list, minus the features this core does
+        // not carry (DECNRCM, KAM, DECSASD, DECKPM, DECRLM, DECPCTERM).
+        // Screen contents, scrollback, tab stops and title survive: a
+        // program that wanted those gone would send RIS.
+        self.scroll_region = Line(0)..Line(self.grid.screen_lines() as i32);
+        self.mode.remove(Mode::ORIGIN | Mode::INSERT | Mode::APP_CURSOR);
+        self.mode.insert(Mode::SHOW_CURSOR);
+        // The standard resets autowrap; xterm restores it to the
+        // resource default instead, so that programs which never set it
+        // keep wrapping, and every terminal since has followed xterm.
+        self.mode.insert(Mode::LINE_WRAP);
+        self.active_charset = Default::default();
+        self.grid.cursor.charsets = Default::default();
+        self.grid.saved_cursor = Cursor::default();
+        self.terminal_attribute(Attr::Reset);
+    }
+
+    #[inline]
     fn terminal_attribute(&mut self, attr: Attr) {
         trace!("Setting attribute: {:?}", attr);
         use crate::crosswords::style::StyleFlags;
