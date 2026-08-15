@@ -3574,7 +3574,6 @@ impl<U: EventListener> Handler for Crosswords<U> {
         let blank = self.grid.blank_with_bg(bg);
 
         let start = self.grid.cursor.pos.col.0;
-        // Ensure deleting within the margins.
         let count = std::cmp::min(count, limit - start);
         let end = start + count;
         let num_cells = limit - end;
@@ -3626,7 +3625,6 @@ impl<U: EventListener> Handler for Crosswords<U> {
         let bg = self.grid.template_style().bg;
         let blank = self.grid.blank_with_bg(bg);
 
-        // Ensure inserting within the margins.
         let count = std::cmp::min(count, limit - self.grid.cursor.pos.col.0);
 
         let source = self.grid.cursor.pos.col;
