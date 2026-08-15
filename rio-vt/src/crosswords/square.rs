@@ -142,6 +142,10 @@ bitflags! {
         const HYPERLINK        = 1 << 2;
  /// Cell carries multi-codepoint grapheme cluster. Lookup via extras_id.
         const GRAPHEME         = 1 << 3;
+ /// Cell is protected from erasure (DECSCA, or SPA/EPA). Not an SGR
+ /// attribute despite being set alongside them: SGR 0 leaves it
+ /// standing, and only a reset or the opposite control clears it.
+        const PROTECTED        = 1 << 4;
     }
 }
 

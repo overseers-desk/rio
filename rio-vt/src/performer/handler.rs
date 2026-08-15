@@ -18,7 +18,7 @@ use crate::crosswords::attr::Attr;
 use crate::ansi::control::C0;
 use crate::ansi::{
     mode::{Mode, NamedPrivateMode, PrivateMode},
-    ClearMode, LineClearMode, TabulationClearMode,
+    ClearMode, LineClearMode, ProtectionScheme, TabulationClearMode,
 };
 use std::fmt::Write;
 
@@ -261,6 +261,23 @@ pub trait Handler {
 
     /// Clear screen.
     fn clear_screen(&mut self, _mode: ClearMode) {}
+
+    /// DECSEL - Selective Erase in Line.
+    ///
+    /// `CSI ? Ps K`, EL sparing the cells marked protected.
+    fn selective_clear_line(&mut self, _mode: LineClearMode) {}
+
+    /// DECSED - Selective Erase in Display.
+    ///
+    /// `CSI ? Ps J`, ED sparing the cells marked protected.
+    fn selective_clear_screen(&mut self, _mode: ClearMode) {}
+
+    /// DECSCA, or SPA/EPA - mark what is written from here on as
+    /// protected from erasure, or stop marking it.
+    ///
+    /// `scheme` is which of the two controls asked, because that is
+    /// what decides which erases honour the mark.
+    fn set_protection(&mut self, _scheme: ProtectionScheme, _protected: bool) {}
 
     /// Set tab stops at every `interval`.
     fn set_tabs(&mut self, _interval: u16) {}
@@ -1389,6 +1406,21 @@ impl<U: Handler> Perform for Performer<'_, U> {
 
                 handler.clear_screen(mode);
             }
+            ('J', [b'?']) => {
+                // DECSED (CSI ? Ps J) -- ED, sparing protected cells.
+                let mode = match next_param_or(0) {
+                    0 => ClearMode::Below,
+                    1 => ClearMode::Above,
+                    2 => ClearMode::All,
+                    3 => ClearMode::Saved,
+                    _ => {
+                        csi_unhandled!();
+                        return;
+                    }
+                };
+
+                handler.selective_clear_screen(mode);
+            }
             ('K', []) => {
                 let mode = match next_param_or(0) {
                     0 => LineClearMode::Right,
@@ -1401,6 +1433,20 @@ impl<U: Handler> Perform for Performer<'_, U> {
                 };
 
                 handler.clear_line(mode);
+            }
+            ('K', [b'?']) => {
+                // DECSEL (CSI ? Ps K) -- EL, sparing protected cells.
+                let mode = match next_param_or(0) {
+                    0 => LineClearMode::Right,
+                    1 => LineClearMode::Left,
+                    2 => LineClearMode::All,
+                    _ => {
+                        csi_unhandled!();
+                        return;
+                    }
+                };
+
+                handler.selective_clear_line(mode);
             }
             ('k', [b' ']) => {
                 // SCP control.
@@ -1471,6 +1517,21 @@ impl<U: Handler> Perform for Performer<'_, U> {
                     return;
                 }
                 handler.report_version();
+            }
+            ('q', [b'"']) => {
+                // DECSCA (CSI Ps " q) -- Select character protection
+                // attribute. 2 is "can erase" alongside the default 0;
+                // only 1 protects.
+                let protected = match next_param_or(0) {
+                    0 | 2 => false,
+                    1 => true,
+                    _ => {
+                        csi_unhandled!();
+                        return;
+                    }
+                };
+
+                handler.set_protection(ProtectionScheme::Dec, protected);
             }
             ('q', [b' ']) => {
                 // DECSCUSR (CSI SP q) -- Set Cursor Style.
@@ -1594,6 +1655,9 @@ impl<U: Handler> Perform for Performer<'_, U> {
             }
             (b'H', []) => self.handler.set_horizontal_tabstop(),
             (b'M', []) => self.handler.reverse_index(),
+            // SPA / EPA -- start and end of guarded area.
+            (b'V', []) => self.handler.set_protection(ProtectionScheme::Iso, true),
+            (b'W', []) => self.handler.set_protection(ProtectionScheme::Iso, false),
             (b'Z', []) => self.handler.identify_terminal(None),
             (b'c', []) => self.handler.reset_state(),
             (b'0', intermediates) => {

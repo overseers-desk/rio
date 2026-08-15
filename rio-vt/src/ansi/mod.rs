@@ -78,6 +78,22 @@ pub enum LineClearMode {
     All,
 }
 
+/// Which control declared a character protected from erasure.
+///
+/// The scheme has to be remembered, not just the protected bit on the
+/// cells, because the two are honoured by different erases: DECSCA's
+/// protection is seen by DECSED and DECSEL alone, while SPA/EPA's is
+/// seen by ED, EL and ECH as well. Once a scheme is declared it stays
+/// declared until a reset; ending the guarded area clears the
+/// attribute, not the scheme.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum ProtectionScheme {
+    /// DECSCA, `CSI Ps " q`.
+    Dec,
+    /// SPA and EPA, `ESC V` and `ESC W`.
+    Iso,
+}
+
 bitflags! {
     /// A set of [`kitty keyboard protocol'] modes.
     ///

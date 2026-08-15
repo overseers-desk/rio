@@ -32,7 +32,7 @@ use crate::ansi::mode::PrivateMode;
 use crate::ansi::sixel;
 use crate::ansi::{
     mode::Mode as AnsiMode, ClearMode, CursorShape, KeyboardModes,
-    KeyboardModesApplyBehavior, LineClearMode, TabulationClearMode,
+    KeyboardModesApplyBehavior, LineClearMode, ProtectionScheme, TabulationClearMode,
 };
 use crate::clipboard::ClipboardType;
 use crate::config::colors::{self, ColorRgb};
@@ -456,6 +456,10 @@ where
     /// keeps its own saved cursor, so it keeps its own saved DECOM.
     saved_origin_mode: bool,
     inactive_saved_origin_mode: bool,
+    /// Which control last declared characters protected, if any. The
+    /// cells carry the protection; this says which erases have to look
+    /// at it (see [`ProtectionScheme`]).
+    protection: Option<ProtectionScheme>,
     tabs: TabStops,
     event_proxy: U,
     pub selection: Option<Selection>,
@@ -534,6 +538,7 @@ impl<U: EventListener> Crosswords<U> {
             left_right_margin: Column(0)..Column(cols),
             saved_origin_mode: false,
             inactive_saved_origin_mode: false,
+            protection: None,
             event_proxy,
             colors: term_colors,
             title: String::from(""),
@@ -2755,6 +2760,217 @@ impl<U: EventListener> Crosswords<U> {
         }
     }
 
+    /// Whether a plain erase -- ED, EL, ECH -- has to spare the cells
+    /// marked protected.
+    ///
+    /// Only SPA/EPA's protection reaches them. DECSCA's is for DECSED
+    /// and DECSEL alone, which is the whole difference between
+    /// esctest's `test_ED_doesNotRespectDECProtection` and its
+    /// `test_ED_respectsISOProtection`.
+    #[inline]
+    fn erase_spares_protected(&self) -> bool {
+        self.protection == Some(ProtectionScheme::Iso)
+    }
+
+    /// Blank whole rows, sparing the protected cells when asked.
+    ///
+    /// The wholesale row reset cannot skip a cell, so a selective
+    /// erase walks them instead.
+    fn erase_rows(&mut self, rows: Range<Line>, blank: Square, spare_protected: bool) {
+        if !spare_protected {
+            self.grid.reset_region(rows);
+            return;
+        }
+
+        for line in (rows.start.0..rows.end.0).map(Line::from) {
+            for cell in &mut self.grid[line][..] {
+                if cell.contains_cell_flag(CellFlags::PROTECTED) {
+                    continue;
+                }
+                *cell = blank;
+            }
+        }
+    }
+
+    /// The erase EL and DECSEL share, differing only in whether the
+    /// protected cells are spared.
+    fn erase_line(&mut self, mode: LineClearMode, spare_protected: bool) {
+        let bg = self.grid.template_style().bg;
+        let blank = self.grid.blank_with_bg(bg);
+        let point = self.grid.cursor.pos;
+        let should_wrap = self.grid.cursor.should_wrap;
+
+        let (left, right) = match mode {
+            LineClearMode::Right if should_wrap => return,
+            LineClearMode::Right => (point.col, Column(self.grid.columns())),
+            LineClearMode::Left => (Column(0), point.col + 1),
+            LineClearMode::All => (Column(0), Column(self.grid.columns())),
+        };
+
+        self.damage.damage_line(point.row.0 as usize);
+
+        self.split_wide_seam(point.row, left.0, blank);
+        self.split_wide_seam(point.row, right.0, blank);
+        let row = &mut self.grid[point.row];
+        for cell in &mut row[left..right] {
+            if spare_protected && cell.contains_cell_flag(CellFlags::PROTECTED) {
+                continue;
+            }
+            *cell = blank;
+        }
+        let range = self.grid.cursor.pos.row..=self.grid.cursor.pos.row;
+        self.selection = self.selection.take().filter(|s| !s.intersects_range(range));
+        self.clip_atlas_placements(point.row.0, point.row.0 + 1, left.0, right.0);
+        if !self.graphics.kitty_placements.is_empty() {
+            self.graphics.kitty_graphics_dirty = true;
+        }
+    }
+
+    /// The erase ED and DECSED share, differing only in whether the
+    /// protected cells are spared.
+    fn erase_screen(&mut self, mode: ClearMode, spare_protected: bool) {
+        self.grid.sync_template_style();
+        let bg = self.grid.template_style().bg;
+        let blank = self.grid.blank_with_bg(bg);
+
+        let screen_lines = self.grid.screen_lines();
+
+        match mode {
+            ClearMode::Above => {
+                let cursor = self.grid.cursor.pos;
+
+                // If there is any line above the cursor's.
+                if cursor.row > 0 {
+                    // Fully clear all lines before the current line.
+                    self.erase_rows(Line(0)..cursor.row, blank, spare_protected);
+                }
+
+                // Clear up to the current column in the current line.
+                let end = std::cmp::min(cursor.col + 1, Column(self.grid.columns()));
+                self.split_wide_seam(cursor.row, 0, blank);
+                self.split_wide_seam(cursor.row, end.0, blank);
+                for cell in &mut self.grid[cursor.row][..end] {
+                    if spare_protected && cell.contains_cell_flag(CellFlags::PROTECTED) {
+                        continue;
+                    }
+                    *cell = blank;
+                }
+
+                let range = Line(0)..=cursor.row;
+                self.selection =
+                    self.selection.take().filter(|s| !s.intersects_range(range));
+
+                let columns = self.grid.columns();
+                self.clip_atlas_placements(0, cursor.row.0, 0, columns);
+                self.clip_atlas_placements(cursor.row.0, cursor.row.0 + 1, 0, end.0);
+            }
+            ClearMode::Below => {
+                let cursor = self.grid.cursor.pos;
+                self.split_wide_seam(cursor.row, cursor.col.0, blank);
+                for cell in &mut self.grid[cursor.row][cursor.col..] {
+                    if spare_protected && cell.contains_cell_flag(CellFlags::PROTECTED) {
+                        continue;
+                    }
+                    *cell = blank;
+                }
+
+                if (cursor.row.0 as usize) < screen_lines - 1 {
+                    self.erase_rows(
+                        (cursor.row + 1)..Line(screen_lines as i32),
+                        blank,
+                        spare_protected,
+                    );
+                }
+
+                let range = cursor.row..Line(screen_lines as i32);
+                self.selection =
+                    self.selection.take().filter(|s| !s.intersects_range(range));
+
+                let columns = self.grid.columns();
+                self.clip_atlas_placements(
+                    cursor.row.0,
+                    cursor.row.0 + 1,
+                    cursor.col.0,
+                    columns,
+                );
+                self.clip_atlas_placements(
+                    cursor.row.0 + 1,
+                    screen_lines as i32,
+                    0,
+                    columns,
+                );
+            }
+            ClearMode::All => {
+                let columns = self.grid.columns();
+                if spare_protected {
+                    // A selective erase blanks the screen where it
+                    // stands: the protected cells have to stay on it,
+                    // so it cannot be done by pushing the viewport
+                    // into history the way the plain erase does.
+                    self.erase_rows(Line(0)..Line(screen_lines as i32), blank, true);
+                    self.clip_atlas_placements(0, screen_lines as i32, 0, columns);
+                } else if self.mode.contains(Mode::ALT_SCREEN) {
+                    self.grid.reset_region(..);
+                    self.clip_atlas_placements(0, screen_lines as i32, 0, columns);
+                } else {
+                    // The viewport scrolls into history below; atlas
+                    // placements are absolutely anchored and follow
+                    // their content into scrollback untouched.
+                    let old_offset = self.grid.display_offset();
+
+                    self.grid.clear_viewport();
+
+                    // Compute number of lines scrolled by clearing the viewport.
+                    let lines = self.grid.display_offset().saturating_sub(old_offset);
+
+                    self.vi_mode_cursor.pos.row = (self.vi_mode_cursor.pos.row - lines)
+                        .grid_clamp(&self.grid, Boundary::Grid);
+                }
+
+                self.selection = None;
+            }
+            ClearMode::Saved if self.history_size() > 0 => {
+                self.grid.clear_history();
+                self.expire_atlas_placements();
+
+                self.vi_mode_cursor.pos.row = self
+                    .vi_mode_cursor
+                    .pos
+                    .row
+                    .grid_clamp(&self.grid, Boundary::Cursor);
+
+                self.selection = self
+                    .selection
+                    .take()
+                    .filter(|s| !s.intersects_range(..Line(0)));
+            }
+            // We have no history to clear.
+            ClearMode::Saved => (),
+        }
+
+        // Mark affected lines as damaged based on clear mode
+        match mode {
+            ClearMode::Above => {
+                let cursor_row = self.grid.cursor.pos.row.0 as usize;
+                for line in 0..=cursor_row {
+                    self.damage.damage_line(line);
+                }
+            }
+            ClearMode::Below => {
+                let cursor_row = self.grid.cursor.pos.row.0 as usize;
+                for line in cursor_row..screen_lines {
+                    self.damage.damage_line(line);
+                }
+            }
+            ClearMode::All | ClearMode::Saved => {
+                self.mark_fully_damaged();
+            }
+        }
+        if !self.graphics.kitty_placements.is_empty() {
+            self.graphics.kitty_graphics_dirty = true;
+        }
+    }
+
     #[inline]
     pub fn mark_line_damaged(&mut self, line: Line) {
         let line_idx = line.0 as usize;
@@ -3605,12 +3821,16 @@ impl<U: EventListener> Handler for Crosswords<U> {
         // Cleared cells have current background color set.
         let bg = self.grid.template_style().bg;
         let blank = self.grid.blank_with_bg(bg);
+        let spare_protected = self.erase_spares_protected();
         let line = self.grid.cursor.pos.row;
         self.damage.damage_line(line.0 as usize);
         self.split_wide_seam(line, start.0, blank);
         self.split_wide_seam(line, end.0, blank);
         let row = &mut self.grid[line];
         for cell in &mut row[start..end] {
+            if spare_protected && cell.contains_cell_flag(CellFlags::PROTECTED) {
+                continue;
+            }
             *cell = blank;
         }
         self.clip_atlas_placements(line.0, line.0 + 1, start.0, end.0);
@@ -3753,6 +3973,7 @@ impl<U: EventListener> Handler for Crosswords<U> {
         self.reset_left_right_margin();
         self.saved_origin_mode = false;
         self.inactive_saved_origin_mode = false;
+        self.protection = None;
         self.tabs = TabStops::new(self.grid.columns());
         self.title_stack = Vec::new();
         self.modify_other_keys = 0;
@@ -3808,6 +4029,14 @@ impl<U: EventListener> Handler for Crosswords<U> {
         self.grid.cursor.charsets = Default::default();
         self.grid.saved_cursor = Cursor::default();
         self.saved_origin_mode = false;
+        // DECSCA back to 0, and with it the scheme to honour. SGR 0
+        // does not do this: the protected attribute only looks like
+        // one of the graphic renditions.
+        self.grid
+            .cursor
+            .template
+            .remove_cell_flag(CellFlags::PROTECTED);
+        self.protection = None;
         self.terminal_attribute(Attr::Reset);
     }
 
@@ -4488,129 +4717,7 @@ impl<U: EventListener> Handler for Crosswords<U> {
 
     #[inline]
     fn clear_screen(&mut self, mode: ClearMode) {
-        self.grid.sync_template_style();
-        let bg = self.grid.template_style().bg;
-        let blank = self.grid.blank_with_bg(bg);
-
-        let screen_lines = self.grid.screen_lines();
-
-        match mode {
-            ClearMode::Above => {
-                let cursor = self.grid.cursor.pos;
-
-                // If there is any line above the cursor's.
-                if cursor.row > 0 {
-                    // Fully clear all lines before the current line.
-                    self.grid.reset_region(..cursor.row);
-                }
-
-                // Clear up to the current column in the current line.
-                let end = std::cmp::min(cursor.col + 1, Column(self.grid.columns()));
-                self.split_wide_seam(cursor.row, 0, blank);
-                self.split_wide_seam(cursor.row, end.0, blank);
-                for cell in &mut self.grid[cursor.row][..end] {
-                    *cell = blank;
-                }
-
-                let range = Line(0)..=cursor.row;
-                self.selection =
-                    self.selection.take().filter(|s| !s.intersects_range(range));
-
-                let columns = self.grid.columns();
-                self.clip_atlas_placements(0, cursor.row.0, 0, columns);
-                self.clip_atlas_placements(cursor.row.0, cursor.row.0 + 1, 0, end.0);
-            }
-            ClearMode::Below => {
-                let cursor = self.grid.cursor.pos;
-                self.split_wide_seam(cursor.row, cursor.col.0, blank);
-                for cell in &mut self.grid[cursor.row][cursor.col..] {
-                    *cell = blank;
-                }
-
-                if (cursor.row.0 as usize) < screen_lines - 1 {
-                    self.grid.reset_region((cursor.row + 1)..);
-                }
-
-                let range = cursor.row..Line(screen_lines as i32);
-                self.selection =
-                    self.selection.take().filter(|s| !s.intersects_range(range));
-
-                let columns = self.grid.columns();
-                self.clip_atlas_placements(
-                    cursor.row.0,
-                    cursor.row.0 + 1,
-                    cursor.col.0,
-                    columns,
-                );
-                self.clip_atlas_placements(
-                    cursor.row.0 + 1,
-                    screen_lines as i32,
-                    0,
-                    columns,
-                );
-            }
-            ClearMode::All => {
-                if self.mode.contains(Mode::ALT_SCREEN) {
-                    self.grid.reset_region(..);
-                    let columns = self.grid.columns();
-                    self.clip_atlas_placements(0, screen_lines as i32, 0, columns);
-                } else {
-                    // The viewport scrolls into history below; atlas
-                    // placements are absolutely anchored and follow
-                    // their content into scrollback untouched.
-                    let old_offset = self.grid.display_offset();
-
-                    self.grid.clear_viewport();
-
-                    // Compute number of lines scrolled by clearing the viewport.
-                    let lines = self.grid.display_offset().saturating_sub(old_offset);
-
-                    self.vi_mode_cursor.pos.row = (self.vi_mode_cursor.pos.row - lines)
-                        .grid_clamp(&self.grid, Boundary::Grid);
-                }
-
-                self.selection = None;
-            }
-            ClearMode::Saved if self.history_size() > 0 => {
-                self.grid.clear_history();
-                self.expire_atlas_placements();
-
-                self.vi_mode_cursor.pos.row = self
-                    .vi_mode_cursor
-                    .pos
-                    .row
-                    .grid_clamp(&self.grid, Boundary::Cursor);
-
-                self.selection = self
-                    .selection
-                    .take()
-                    .filter(|s| !s.intersects_range(..Line(0)));
-            }
-            // We have no history to clear.
-            ClearMode::Saved => (),
-        }
-
-        // Mark affected lines as damaged based on clear mode
-        match mode {
-            ClearMode::Above => {
-                let cursor_row = self.grid.cursor.pos.row.0 as usize;
-                for line in 0..=cursor_row {
-                    self.damage.damage_line(line);
-                }
-            }
-            ClearMode::Below => {
-                let cursor_row = self.grid.cursor.pos.row.0 as usize;
-                for line in cursor_row..screen_lines {
-                    self.damage.damage_line(line);
-                }
-            }
-            ClearMode::All | ClearMode::Saved => {
-                self.mark_fully_damaged();
-            }
-        }
-        if !self.graphics.kitty_placements.is_empty() {
-            self.graphics.kitty_graphics_dirty = true;
-        }
+        self.erase_screen(mode, self.erase_spares_protected())
     }
 
     #[inline]
@@ -4854,31 +4961,37 @@ impl<U: EventListener> Handler for Crosswords<U> {
 
     #[inline]
     fn clear_line(&mut self, mode: LineClearMode) {
-        let bg = self.grid.template_style().bg;
-        let blank = self.grid.blank_with_bg(bg);
-        let point = self.grid.cursor.pos;
-        let should_wrap = self.grid.cursor.should_wrap;
+        self.erase_line(mode, self.erase_spares_protected())
+    }
 
-        let (left, right) = match mode {
-            LineClearMode::Right if should_wrap => return,
-            LineClearMode::Right => (point.col, Column(self.grid.columns())),
-            LineClearMode::Left => (Column(0), point.col + 1),
-            LineClearMode::All => (Column(0), Column(self.grid.columns())),
-        };
+    /// DECSEL - like EL, but always sparing the protected cells.
+    #[inline]
+    fn selective_clear_line(&mut self, mode: LineClearMode) {
+        self.erase_line(mode, true)
+    }
 
-        self.damage.damage_line(point.row.0 as usize);
+    /// DECSED - like ED, but always sparing the protected cells.
+    #[inline]
+    fn selective_clear_screen(&mut self, mode: ClearMode) {
+        self.erase_screen(mode, true)
+    }
 
-        self.split_wide_seam(point.row, left.0, blank);
-        self.split_wide_seam(point.row, right.0, blank);
-        let row = &mut self.grid[point.row];
-        for cell in &mut row[left..right] {
-            *cell = blank;
-        }
-        let range = self.grid.cursor.pos.row..=self.grid.cursor.pos.row;
-        self.selection = self.selection.take().filter(|s| !s.intersects_range(range));
-        self.clip_atlas_placements(point.row.0, point.row.0 + 1, left.0, right.0);
-        if !self.graphics.kitty_placements.is_empty() {
-            self.graphics.kitty_graphics_dirty = true;
+    /// DECSCA, or SPA/EPA. Both mark the cells written from here on,
+    /// and differ only in which erases have to look at the mark, which
+    /// is what `scheme` records.
+    #[inline]
+    fn set_protection(&mut self, scheme: ProtectionScheme, protected: bool) {
+        self.protection = Some(scheme);
+        if protected {
+            self.grid
+                .cursor
+                .template
+                .insert_cell_flag(CellFlags::PROTECTED);
+        } else {
+            self.grid
+                .cursor
+                .template
+                .remove_cell_flag(CellFlags::PROTECTED);
         }
     }
 
@@ -8839,6 +8952,63 @@ mod tests {
         assert_eq!(main_column_after_round_trip(b"47"), 7);
         assert_eq!(main_column_after_round_trip(b"1047"), 7);
         assert_eq!(main_column_after_round_trip(b"1049"), 2);
+    }
+
+    /// Which erases spare a protected cell depends on which control
+    /// protected it: DECSCA's mark is for DECSED and DECSEL alone,
+    /// SPA/EPA's is for every erase. esctest covers the SPA/EPA half
+    /// (`test_ED_respectsISOProtection` and its EL and ECH siblings);
+    /// the selective erases themselves are outside the families the
+    /// harness runs, so they are held here.
+    #[test]
+    fn protection_is_honoured_by_the_erases_that_declared_it() {
+        use crate::performer::handler::Processor;
+
+        // Write "abc" with `guard` around the "c", then erase from
+        // the start of the line with `erase`, and read the row back.
+        fn erased(guard: (&[u8], &[u8]), erase: &[u8]) -> String {
+            let mut term: Crosswords<VoidListener> = Crosswords::new(
+                CrosswordsSize::new(10, 3),
+                CursorShape::Block,
+                VoidListener,
+                WindowId::from(0),
+                0,
+                20,
+            );
+            let mut parser = Processor::default();
+            parser.advance(&mut term, b"ab");
+            parser.advance(&mut term, guard.0);
+            parser.advance(&mut term, b"c");
+            parser.advance(&mut term, guard.1);
+            parser.advance(&mut term, b"\x1b[1;1H");
+            parser.advance(&mut term, erase);
+
+            (0..3).map(|c| term.grid[Line(0)][Column(c)].c()).collect()
+        }
+
+        const DECSCA: (&[u8], &[u8]) = (b"\x1b[1\"q", b"\x1b[0\"q");
+        const SPA_EPA: (&[u8], &[u8]) = (b"\x1bV", b"\x1bW");
+
+        // DECSCA's protection is invisible to EL, ED and ECH.
+        assert_eq!(erased(DECSCA, b"\x1b[2K"), "\0\0\0");
+        assert_eq!(erased(DECSCA, b"\x1b[0J"), "\0\0\0");
+        assert_eq!(erased(DECSCA, b"\x1b[3X"), "\0\0\0");
+
+        // The selective erases see it.
+        assert_eq!(erased(DECSCA, b"\x1b[?2K"), "\0\0c");
+        assert_eq!(erased(DECSCA, b"\x1b[?0J"), "\0\0c");
+
+        // SPA/EPA's protection is seen by all of them.
+        assert_eq!(erased(SPA_EPA, b"\x1b[2K"), "\0\0c");
+        assert_eq!(erased(SPA_EPA, b"\x1b[0J"), "\0\0c");
+        assert_eq!(erased(SPA_EPA, b"\x1b[3X"), "\0\0c");
+        assert_eq!(erased(SPA_EPA, b"\x1b[?2K"), "\0\0c");
+
+        // DECSTR withdraws the scheme, so a later plain erase clears
+        // the cells a guarded area left behind. Without this, esctest's
+        // between-test reset would leak protection from one test to the
+        // next.
+        assert_eq!(erased(SPA_EPA, b"\x1b[!p\x1b[1;1H\x1b[2K"), "\0\0\0");
     }
 
     /// Damage soundness: every row whose visible content changed since
