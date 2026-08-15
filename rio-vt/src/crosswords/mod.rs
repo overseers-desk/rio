@@ -2633,59 +2633,76 @@ impl<U: EventListener> Crosswords<U> {
         CursorState { pos, content }
     }
 
-    pub fn swap_alt(&mut self) {
-        if !self.mode.contains(Mode::ALT_SCREEN) {
-            // Set alt screen cursor to the current primary screen cursor.
-            self.inactive_grid.cursor = self.grid.cursor.clone();
+    /// Blank the alternate screen and drop the images standing on it.
+    ///
+    /// Always called while the alternate screen is the *inactive*
+    /// grid: entering, it has not been swapped in yet; leaving, it has
+    /// just been swapped out. That is also the screen
+    /// `kitty_inactive_screen` names, so both directions reach the
+    /// same state through the same field.
+    fn clear_inactive_screen(&mut self) {
+        self.inactive_grid.sync_template_style();
+        self.inactive_grid.reset_region(..);
 
-            // Extras ids are local to a grid's table. If the template
-            // carries a hyperlink (OSC 8 open across the screen
-            // switch), re-intern it into the alt table; a foreign id
-            // would resolve against the wrong table on every cell the
-            // alt screen writes.
-            if let Some(id) = self.inactive_grid.cursor.template.extras_id() {
-                let hyperlink = self
-                    .grid
-                    .extras_table
-                    .get(id)
-                    .and_then(|extras| extras.hyperlink.clone());
-                let new_id = hyperlink.map(|hyperlink| {
-                    self.inactive_grid
-                        .alloc_extras(crate::crosswords::square::Extras {
-                            hyperlink: Some(hyperlink),
-                            ..Default::default()
-                        })
-                });
+        // The alt screen starts blank: sixel/iTerm2 placements
+        // stashed from a previous alt session die with its
+        // contents (DEC grid-plane semantics; kitty state
+        // intentionally persists per screen).
+        let stale = &mut self.graphics.kitty_inactive_screen;
+        if !stale.atlas_placements.is_empty() {
+            let keys: Vec<u64> = stale.atlas_key_refs.keys().copied().collect();
+            {
+                let mut removals = self.graphics.texture_operations.lock();
+                removals.extend(keys.iter().copied());
+            }
+            stale.atlas_placements.clear();
+            stale.atlas_key_refs.clear();
+            // The bytes go back to the budget with the textures.
+            self.graphics.untrack_atlas_keys(&keys);
+            self.send_graphics_updates();
+        }
+    }
+
+    /// Exchange the two screens, which is all mode 47 asks for.
+    ///
+    /// The cursor is one position, not one per screen, so it is
+    /// carried onto the grid about to become active; each screen's
+    /// *saved* cursor stays with its own grid, which is what lets a
+    /// program keep one DECSC on each. `clear_alt` blanks the
+    /// alternate screen as part of the switch, which mode 1049 asks
+    /// for on the way in and mode 1047 on the way out. The cursor save
+    /// and restore that only 1049 performs live in [`Self::swap_alt`].
+    fn swap_screens(&mut self, clear_alt: bool) {
+        let entering = !self.mode.contains(Mode::ALT_SCREEN);
+
+        self.inactive_grid.cursor = self.grid.cursor.clone();
+
+        // Extras ids are local to a grid's table. If the template
+        // carries a hyperlink (OSC 8 open across the screen
+        // switch), re-intern it into the incoming table; a foreign id
+        // would resolve against the wrong table on every cell the
+        // incoming screen writes.
+        if let Some(id) = self.inactive_grid.cursor.template.extras_id() {
+            let hyperlink = self
+                .grid
+                .extras_table
+                .get(id)
+                .and_then(|extras| extras.hyperlink.clone());
+            let new_id = hyperlink.map(|hyperlink| {
                 self.inactive_grid
-                    .cursor
-                    .template
-                    .set_extras_id(new_id.filter(|&id| id != 0));
-            }
+                    .alloc_extras(crate::crosswords::square::Extras {
+                        hyperlink: Some(hyperlink),
+                        ..Default::default()
+                    })
+            });
+            self.inactive_grid
+                .cursor
+                .template
+                .set_extras_id(new_id.filter(|&id| id != 0));
+        }
 
-            // Drop information about the primary screens saved cursor.
-            self.grid.saved_cursor = self.grid.cursor.clone();
-
-            // Reset alternate screen contents.
-            self.inactive_grid.sync_template_style();
-            self.inactive_grid.reset_region(..);
-
-            // The alt screen starts blank: sixel/iTerm2 placements
-            // stashed from a previous alt session die with its
-            // contents (DEC grid-plane semantics; kitty state
-            // intentionally persists per screen).
-            let stale = &mut self.graphics.kitty_inactive_screen;
-            if !stale.atlas_placements.is_empty() {
-                let keys: Vec<u64> = stale.atlas_key_refs.keys().copied().collect();
-                {
-                    let mut removals = self.graphics.texture_operations.lock();
-                    removals.extend(keys.iter().copied());
-                }
-                stale.atlas_placements.clear();
-                stale.atlas_key_refs.clear();
-                // The bytes go back to the budget with the textures.
-                self.graphics.untrack_atlas_keys(&keys);
-                self.send_graphics_updates();
-            }
+        if clear_alt && entering {
+            self.clear_inactive_screen();
         }
 
         mem::swap(
@@ -2714,6 +2731,28 @@ impl<U: EventListener> Crosswords<U> {
         // rebuilds against the new active screen.)
         self.graphics.swap_kitty_screen_state();
         self.mark_fully_damaged();
+
+        if clear_alt && !entering {
+            self.clear_inactive_screen();
+        }
+    }
+
+    /// Switch to or from the alternate screen the way mode 1049 does:
+    /// saving the cursor and clearing the alternate screen on the way
+    /// in, restoring the cursor on the way out.
+    pub fn swap_alt(&mut self) {
+        if self.mode.contains(Mode::ALT_SCREEN) {
+            self.swap_screens(false);
+            // "Restore cursor as in DECRC": the main screen's saved
+            // cursor is the one this mode wrote on the way in, and
+            // nothing on the alternate screen could reach it.
+            self.grid.cursor = self.grid.saved_cursor.clone();
+        } else {
+            // "Save cursor as in DECSC", which drops whatever the
+            // primary screen's saved cursor held.
+            self.grid.saved_cursor = self.grid.cursor.clone();
+            self.swap_screens(true);
+        }
     }
 
     #[inline]
@@ -3082,6 +3121,13 @@ impl<U: EventListener> Handler for Crosswords<U> {
                     self.swap_alt();
                 }
             }
+            // Both of the older switches enter the alternate screen
+            // bare: 1047's clear is on its exit, not its entry.
+            NamedPrivateMode::SwapScreen | NamedPrivateMode::SwapScreenAndClearOnExit => {
+                if !self.mode.contains(Mode::ALT_SCREEN) {
+                    self.swap_screens(false);
+                }
+            }
             NamedPrivateMode::ShowCursor => self.mode.insert(Mode::SHOW_CURSOR),
             NamedPrivateMode::CursorKeys => self.mode.insert(Mode::APP_CURSOR),
             // Mouse protocols are mutually exclusive.
@@ -3181,6 +3227,16 @@ impl<U: EventListener> Handler for Crosswords<U> {
                     self.swap_alt();
                 }
             }
+            NamedPrivateMode::SwapScreen => {
+                if self.mode.contains(Mode::ALT_SCREEN) {
+                    self.swap_screens(false);
+                }
+            }
+            NamedPrivateMode::SwapScreenAndClearOnExit => {
+                if self.mode.contains(Mode::ALT_SCREEN) {
+                    self.swap_screens(true);
+                }
+            }
             NamedPrivateMode::ShowCursor => self.mode.remove(Mode::SHOW_CURSOR),
             NamedPrivateMode::CursorKeys => self.mode.remove(Mode::APP_CURSOR),
             // The mouse protocols are one setting, so resetting any of them
@@ -3261,7 +3317,9 @@ impl<U: EventListener> Handler for Crosswords<U> {
                 NamedPrivateMode::UrgencyHints => {
                     self.mode.contains(Mode::URGENCY_HINTS).into()
                 }
-                NamedPrivateMode::SwapScreenAndSetRestoreCursor => {
+                NamedPrivateMode::SwapScreen
+                | NamedPrivateMode::SwapScreenAndClearOnExit
+                | NamedPrivateMode::SwapScreenAndSetRestoreCursor => {
                     self.mode.contains(Mode::ALT_SCREEN).into()
                 }
                 NamedPrivateMode::BracketedPaste => {
@@ -8718,6 +8776,69 @@ mod tests {
         assert_eq!(cw.grid[Line(0)][Column(0)].wide(), Wide::Wide);
         assert_eq!(extras_of(&cw, 0, 0), ['\u{FE0F}']);
         assert!(partial_damage_lines(&mut cw).contains(&0));
+    }
+
+    /// The three alternate-screen switches differ only in the clearing
+    /// and the cursor save, and each difference is visible from the
+    /// main screen after a round trip: 47 leaves the alternate screen
+    /// standing, 1047 blanks it on the way out, and 1049 blanks it on
+    /// the way in while putting the cursor back where it entered.
+    #[test]
+    fn alt_screen_modes_differ_in_clearing_and_cursor() {
+        use crate::performer::handler::Processor;
+
+        fn alt_text(mode: &[u8]) -> String {
+            let mut term: Crosswords<VoidListener> = Crosswords::new(
+                CrosswordsSize::new(10, 3),
+                CursorShape::Block,
+                VoidListener,
+                WindowId::from(0),
+                0,
+                20,
+            );
+            let mut parser = Processor::default();
+
+            // Fill the alternate screen, leave it, then come back and
+            // read what survived.
+            let enter = [b"\x1b[?".as_slice(), mode, b"h"].concat();
+            let leave = [b"\x1b[?".as_slice(), mode, b"l"].concat();
+            parser.advance(&mut term, &enter);
+            parser.advance(&mut term, b"\x1b[1;1Halt");
+            parser.advance(&mut term, &leave);
+            parser.advance(&mut term, &enter);
+
+            (0..3).map(|c| term.grid[Line(0)][Column(c)].c()).collect()
+        }
+
+        // 47 clears at neither end, so the text is still there.
+        assert_eq!(alt_text(b"47"), "alt");
+        // 1047 blanked it as it left.
+        assert_eq!(alt_text(b"1047"), "\0\0\0");
+        // 1049 blanks it on every entry.
+        assert_eq!(alt_text(b"1049"), "\0\0\0");
+
+        // Only 1049 restores the main screen's cursor: 47 hands back
+        // the position the alternate screen was left at.
+        fn main_column_after_round_trip(mode: &[u8]) -> usize {
+            let mut term: Crosswords<VoidListener> = Crosswords::new(
+                CrosswordsSize::new(10, 3),
+                CursorShape::Block,
+                VoidListener,
+                WindowId::from(0),
+                0,
+                20,
+            );
+            let mut parser = Processor::default();
+            parser.advance(&mut term, b"\x1b[1;3H");
+            parser.advance(&mut term, &[b"\x1b[?".as_slice(), mode, b"h"].concat());
+            parser.advance(&mut term, b"\x1b[1;8H");
+            parser.advance(&mut term, &[b"\x1b[?".as_slice(), mode, b"l"].concat());
+            term.grid.cursor.pos.col.0
+        }
+
+        assert_eq!(main_column_after_round_trip(b"47"), 7);
+        assert_eq!(main_column_after_round_trip(b"1047"), 7);
+        assert_eq!(main_column_after_round_trip(b"1049"), 2);
     }
 
     /// Damage soundness: every row whose visible content changed since

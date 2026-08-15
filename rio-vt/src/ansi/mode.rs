@@ -60,6 +60,7 @@ impl PrivateMode {
             12 => Self::Named(NamedPrivateMode::BlinkingCursor),
             25 => Self::Named(NamedPrivateMode::ShowCursor),
             45 => Self::Named(NamedPrivateMode::ReverseWrapInline),
+            47 => Self::Named(NamedPrivateMode::SwapScreen),
             69 => Self::Named(NamedPrivateMode::LeftRightMargin),
             1000 => Self::Named(NamedPrivateMode::ReportMouseClicks),
             1002 => Self::Named(NamedPrivateMode::ReportCellMouseMotion),
@@ -70,6 +71,7 @@ impl PrivateMode {
             1007 => Self::Named(NamedPrivateMode::AlternateScroll),
             1042 => Self::Named(NamedPrivateMode::UrgencyHints),
             1045 => Self::Named(NamedPrivateMode::ReverseWrapExtend),
+            1047 => Self::Named(NamedPrivateMode::SwapScreenAndClearOnExit),
             1049 => Self::Named(NamedPrivateMode::SwapScreenAndSetRestoreCursor),
             2004 => Self::Named(NamedPrivateMode::BracketedPaste),
             2026 => Self::Named(NamedPrivateMode::SyncUpdate),
@@ -126,6 +128,12 @@ pub enum NamedPrivateMode {
     /// keeps the movement inside the logical line a program is editing.
     /// Requires [`Self::LineWrap`].
     ReverseWrapInline = 45,
+    /// Use the alternate screen buffer, xterm.
+    ///
+    /// The bare switch, and the oldest of the three: it neither saves
+    /// the cursor nor clears either screen, so whatever the alternate
+    /// screen held from a previous visit is still on it.
+    SwapScreen = 47,
     /// DECLRMM - left and right margin mode.
     ///
     /// While set, DECSLRM's margins bound scrolling, insertion,
@@ -146,6 +154,18 @@ pub enum NamedPrivateMode {
     /// the backwards move ignores whether the row above wrapped, and
     /// leaving the top margin lands on the bottom one.
     ReverseWrapExtend = 1045,
+    /// Use the alternate screen buffer, clearing it on the way out,
+    /// xterm.
+    ///
+    /// [`Self::SwapScreen`] plus the clear, and note which end it is
+    /// on: 1047 blanks the alternate screen as it *leaves* it, where
+    /// [`Self::SwapScreenAndSetRestoreCursor`] blanks it as it enters.
+    SwapScreenAndClearOnExit = 1047,
+    /// Use the alternate screen buffer, saving the cursor and clearing
+    /// the screen on the way in, xterm.
+    ///
+    /// The combination of 1047 and 1048 that terminfo-based programs
+    /// are told to use in place of [`Self::SwapScreen`].
     SwapScreenAndSetRestoreCursor = 1049,
     BracketedPaste = 2004,
     /// The mode is handled automatically by [`Processor`].
