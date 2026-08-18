@@ -229,7 +229,18 @@ impl Grid<Square> {
                 // this will always be either `0` or `1`.
                 let line_delta = self.cursor.pos.row - target.row;
 
-                if line_delta != 0 && row.is_clear() {
+                // Everything this row held moved onto the merge target,
+                // so it must not be pushed: an emptied row here is a hole
+                // in the middle of the joined content, and the join stops
+                // at it, because `should_reflow` reads the wrap flag of a
+                // row that no longer has cells. A `LeadingSpacer` closing
+                // the merge target is then left mid-row once the rows are
+                // grown to the new width, with the wide char it stands in
+                // for orphaned below the hole. `line_delta` is zero
+                // exactly when the cursor could not move up, being
+                // already clamped to the top of the grid, which says
+                // nothing about whether the row still holds content.
+                if row.is_clear() {
                     continue;
                 }
 

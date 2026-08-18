@@ -427,3 +427,57 @@ fn grow_reflow_remap_tracks_unmerged_wide_char() {
     assert_eq!(remap.new_pos, vec![0, 1]);
     assert_eq!(grid[Line(1)][Column(0)], wide_cell('W'));
 }
+
+#[test]
+fn grow_reflow_drops_the_emptied_cursor_line() {
+    // Three rows of one soft-wrapped line at two columns: a wide pair,
+    // then a narrow cell whose trailing leading spacer says the wide
+    // char below did not fit, then that wide char. Growing rejoins the
+    // first two rows, which empties the second one.
+    //
+    // The cursor sits on that second row, at the top of the viewport,
+    // so it cannot move up with the content and the line delta comes
+    // out zero. The emptied row must be dropped all the same: pushed,
+    // it lands as a blank row between the merge target and the wide
+    // char, and the leading spacer that closes the merge target then
+    // points at the blank row instead of at the char it stands in for.
+    let mut grid = Grid::<Square>::new(2, 2, 2);
+    grid[Line(0)][Column(0)] = wide_cell('W');
+    grid[Line(0)][Column(1)] = {
+        let mut spacer = spacer_cell();
+        spacer.set_wrapline(true);
+        spacer
+    };
+    grid[Line(1)][Column(0)] = cell('x');
+    grid[Line(1)][Column(1)] = {
+        let mut spacer = Square::default();
+        spacer.set_wide(crate::crosswords::square::Wide::LeadingSpacer);
+        spacer.set_wrapline(true);
+        spacer
+    };
+
+    // Move the wide pair into history, so the cursor's row is the one
+    // merged into it, and put the displaced wide char below.
+    grid.scroll_up(&(Line(0)..Line(2)), 1);
+    grid[Line(1)][Column(0)] = wide_cell('X');
+    grid[Line(1)][Column(1)] = spacer_cell();
+    grid.cursor.pos = Pos::new(Line(0), Column(0));
+
+    grid.resize(true, 2, 4);
+
+    // The join fills the merge target: the wide pair, the narrow cell,
+    // and the leading spacer closing the row.
+    assert_eq!(grid.total_lines(), 2);
+    assert_eq!(grid[Line(0)][Column(0)], wide_cell('W'));
+    assert_eq!(grid[Line(0)][Column(1)], spacer_cell());
+    assert_eq!(grid[Line(0)][Column(2)], cell('x'));
+    assert_eq!(
+        grid[Line(0)][Column(3)].wide(),
+        crate::crosswords::square::Wide::LeadingSpacer
+    );
+    assert!(grid[Line(0)][Column(3)].wrapline());
+
+    // And the wide char it stands in for is on the very next row.
+    assert_eq!(grid[Line(1)][Column(0)], wide_cell('X'));
+    assert_eq!(grid[Line(1)][Column(1)], spacer_cell());
+}
