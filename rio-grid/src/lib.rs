@@ -3,8 +3,12 @@
 // This source code is licensed under the MIT license found in the
 // LICENSE file in the root directory of this source tree.
 
+//! `rio-grid`: shared grid-emit crate.
+//!
 //! Translates terminal `Square` cells into `CellBg` / `CellText`
-//! instances for the grid GPU renderer.
+//! instances for the grid GPU renderer. Decoupled from any frontend
+//! via the [`GridPalette`] trait, so both rioterm and libsugarloaf can
+//! drive it.
 //!
 //! `build_row_bg` is one CellBg per cell; `build_row_fg` does
 //! **run-level shaping** so ligatures (`=>`, `!=`, `fi`) form
@@ -28,8 +32,8 @@ use rio_backend::config::colors::{AnsiColor, NamedColor};
 use rio_backend::crosswords::grid::row::Row;
 use rio_backend::crosswords::pos::{Column, Line, Pos};
 use rio_backend::crosswords::search::Match;
-use rio_backend::crosswords::square::{ContentTag, Extras, Square};
-use rio_backend::crosswords::style::{Style, StyleFlags};
+use rio_backend::crosswords::square::{ContentTag, Extras, Square, Wide};
+use rio_backend::crosswords::style::{Style, StyleFlags, UnderlineKind};
 use rio_backend::selection::SelectionRange;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
@@ -37,20 +41,98 @@ use smallvec::SmallVec;
 /// Snapshot's per-frame extras map. Keyed by the cell's `extras_id`,
 /// populated by `Crosswords::snapshot_visible` from a walk of visible
 /// cells. The renderer reads via `extras.get(&id)`.
-pub(crate) type ExtrasMap = FxHashMap<u16, Extras>;
+pub type ExtrasMap = FxHashMap<u16, Extras>;
 
-use crate::renderer::Renderer;
+pub mod preedit;
+use preedit::{PreeditCaret, PreeditCell, PreeditLine};
 
+/// The IME composition threaded into a row build. Only handed to the
+/// emit passes for the single row the composition lives on.
+pub struct PreeditRow<'a> {
+    pub line: &'a PreeditLine,
+    /// The cursor color the frame resolved once (OSC 12 wins, then the
+    /// theme): the same value the cursor-block uniforms use, threaded
+    /// here so the block fill, the PastEnd beam, and the cursor can
+    /// never diverge.
+    pub block_bg: [u8; 4],
+}
+
+impl PreeditRow<'_> {
+    #[inline]
+    fn cell(&self, col: usize) -> Option<PreeditCell> {
+        self.line.cell(col)
+    }
+
+    /// Whether ink drawn at `col` spanning `span` cells would land on
+    /// any composition cell. Used where the span is dynamic (a custom
+    /// glyph's render span); per-cell emitters use [`Self::suppresses`].
+    #[inline]
+    fn covers_ink(&self, col: usize, span: usize) -> bool {
+        (col..col.saturating_add(span)).any(|c| self.cell(c).is_some())
+    }
+
+    /// THE suppression policy for per-cell fg emitters (glyphs and
+    /// their decorations) while composing: drop the cell when it is
+    /// under the block, when it is a wide base whose spacer is, or
+    /// when it is a spacer whose base is. Half-covered wide glyphs
+    /// vanish whole (the rule the grid applies when half of a wide
+    /// char is overwritten), and neither half may leave a floating
+    /// decoration behind.
+    #[inline]
+    fn suppresses(&self, sq: Square, col: usize) -> bool {
+        if self.cell(col).is_some() {
+            return true;
+        }
+        match sq.wide() {
+            Wide::Wide => self.cell(col + 1).is_some(),
+            Wide::Spacer => col > 0 && self.cell(col - 1).is_some(),
+            _ => false,
+        }
+    }
+}
+
+/// Color/palette operations the emit code needs from its host
+/// renderer. Implemented by the frontend (e.g. rioterm's `Renderer`)
+/// and passed by generic reference into the per-cell hot path, so the
+/// calls monomorphize with no vtable cost.
+pub trait GridPalette {
+    fn named_colors(&self) -> &rio_backend::config::colors::Colors;
+    fn compute_color(
+        &self,
+        color: &AnsiColor,
+        flags: StyleFlags,
+        term_colors: &TermColors,
+    ) -> rio_backend::config::colors::ColorArray;
+    fn compute_bg_color(
+        &self,
+        cell_style: &Style,
+        term_colors: &TermColors,
+    ) -> rio_backend::config::colors::ColorArray;
+    fn color(
+        &self,
+        idx: usize,
+        term_colors: &TermColors,
+    ) -> rio_backend::config::colors::ColorArray;
+    fn use_drawable_chars(&self) -> bool;
+    fn opacity_cells(&self) -> bool;
+    fn cell_bg_alpha(&self) -> u8;
+    fn ignore_selection_fg_color(&self) -> bool;
+}
+
+/// A single hint-mode label overlaid on a cell (leader-key jump
+/// target). Mirrors the frontend's own `HintLabel`; the frontend
+/// copies its fields into this at the call sites.
+pub struct HintLabel {
+    pub position: Pos,
+    pub label: char,
+    pub is_first: bool,
+}
+
+/// The pre-resolved style for cell `x`: bg-only cells already hold the
+/// default here (their color travels inline in the cell).
 #[inline(always)]
-pub(crate) fn resolve_style(style_table: &[Style], sq: Square) -> Style {
-    if sq.is_bg_only() {
-        return Style::default();
-    }
-    let sid = sq.style_id() as usize;
-    if sid == 0 {
-        return Style::default();
-    }
-    style_table.get(sid).copied().unwrap_or_default()
+pub fn resolve_style(row_styles: &[Style], x: usize) -> Style {
+    row_styles.get(x).copied().unwrap_or_default()
 }
 
 /// Per-row selection interval, in column indices. `None` = row is
@@ -230,45 +312,52 @@ fn pos_eq(a: Pos, b: Pos) -> bool {
     a.row == b.row && a.col == b.col
 }
 
-pub fn push_hint_label_styles(
-    style_table: &mut Vec<Style>,
+/// The two hint-label badge styles: (first-char, following-chars).
+pub fn hint_label_styles(
     hint_foreground: rio_backend::config::colors::ColorArray,
     hint_background: rio_backend::config::colors::ColorArray,
-) -> u16 {
+) -> (Style, Style) {
     use rio_backend::config::colors::ColorRgb;
-    let base = style_table.len() as u16;
     let fg = AnsiColor::Spec(ColorRgb::from_color_arr(hint_foreground));
-    style_table.push(Style {
+    let first = Style {
         fg,
         bg: AnsiColor::Spec(ColorRgb::from_color_arr(hint_background)),
         underline_color: None,
         flags: StyleFlags::BOLD,
-    });
+    };
     let dimmed = [
         hint_background[0] * 0.8,
         hint_background[1] * 0.8,
         hint_background[2] * 0.8,
         hint_background[3],
     ];
-    style_table.push(Style {
+    let rest = Style {
         fg,
         bg: AnsiColor::Spec(ColorRgb::from_color_arr(dimmed)),
         underline_color: None,
         flags: StyleFlags::BOLD,
-    });
-    base
+    };
+    (first, rest)
 }
+
+/// Style id stamped on overlaid hint-label cells. Never produced by
+/// interning (the id cap stops before this index), so the shaping-run
+/// id comparison always breaks at label boundaries even though the
+/// badge style itself lives in the resolved row styles.
+const HINT_LABEL_STYLE_ID: u16 = u16::MAX;
 
 pub fn overlay_hint_labels(
     row: &Row<Square>,
-    labels: &[crate::context::renderable::HintLabel],
+    row_styles: &[Style],
+    labels: &[HintLabel],
     y: usize,
     display_offset: i32,
-    label_style_base: u16,
+    label_styles: (Style, Style),
     row_hints: &mut Vec<RowHint>,
-) -> Option<Row<Square>> {
+) -> Option<(Row<Square>, Vec<Style>)> {
     let line = Line((y as i32) - display_offset);
-    let mut out: Option<Row<Square>> = None;
+    let mut out: Option<(Row<Square>, Vec<Style>)> = None;
+    let (first_style, rest_style) = label_styles;
     for label in labels {
         if label.position.row != line {
             continue;
@@ -277,10 +366,19 @@ pub fn overlay_hint_labels(
         if col >= row.len() {
             continue;
         }
-        let target = out.get_or_insert_with(|| row.clone());
+        let (target, styles) = out.get_or_insert_with(|| {
+            let mut styles = row_styles.to_vec();
+            styles.resize(row.len(), Style::default());
+            (row.clone(), styles)
+        });
         let mut sq = Square::from_char(label.label);
-        sq.set_style_id(label_style_base + if label.is_first { 0 } else { 1 });
+        sq.set_style_id(HINT_LABEL_STYLE_ID);
         target[Column(col)] = sq;
+        styles[col] = if label.is_first {
+            first_style
+        } else {
+            rest_style
+        };
         row_hints.insert(
             0,
             RowHint {
@@ -322,13 +420,15 @@ fn cell_in_hover_underline(row_hints: &[RowHint], col: u16) -> bool {
 /// `search_focused_match_foreground` from
 /// `colors::Colors` (`rio-backend/src/config/colors/mod.rs:287,299`).
 #[inline]
-fn cell_fg_hinted(tag: HintTag, renderer: &Renderer) -> [u8; 4] {
+fn cell_fg_hinted<P: GridPalette>(tag: HintTag, palette: &P) -> [u8; 4] {
     match tag {
         HintTag::Focused => {
-            normalized_to_u8(renderer.named_colors.search_focused_match_foreground)
+            normalized_to_u8(palette.named_colors().search_focused_match_foreground)
         }
-        HintTag::Match => normalized_to_u8(renderer.named_colors.search_match_foreground),
-        HintTag::Label => normalized_to_u8(renderer.named_colors.hint_foreground),
+        HintTag::Match => {
+            normalized_to_u8(palette.named_colors().search_match_foreground)
+        }
+        HintTag::Label => normalized_to_u8(palette.named_colors().hint_foreground),
         // Hover doesn't change fg color; defensive — `cell_in_row_hints`
         // already filters this tag out, so this arm shouldn't fire.
         HintTag::HyperlinkHover => [0, 0, 0, 0],
@@ -342,20 +442,20 @@ use rio_backend::sugarloaf::grid::{
 
 // Bg + shared helpers
 
-pub fn cell_fg(
+pub fn cell_fg<P: GridPalette>(
     sq: Square,
     style: Style,
-    renderer: &Renderer,
+    palette: &P,
     term_colors: &TermColors,
 ) -> [u8; 4] {
     if sq.is_bg_only() {
-        return normalized_to_u8(renderer.named_colors.foreground);
+        return normalized_to_u8(palette.named_colors().foreground);
     }
     let mut style = style;
     if style.flags.contains(StyleFlags::INVERSE) {
         std::mem::swap(&mut style.fg, &mut style.bg);
     }
-    let color = renderer.compute_color(&style.fg, style.flags, term_colors);
+    let color = palette.compute_color(&style.fg, style.flags, term_colors);
     normalized_to_u8(color)
 }
 
@@ -367,25 +467,23 @@ pub fn cell_fg(
 /// has a default selection_foreground populated in its theme, so we
 /// use it directly.
 #[inline]
-pub fn cell_fg_selected(
+pub fn cell_fg_selected<P: GridPalette>(
     sq: Square,
     style: Style,
-    renderer: &Renderer,
+    palette: &P,
     term_colors: &TermColors,
 ) -> [u8; 4] {
-    if renderer.ignore_selection_fg_color {
-        cell_fg(sq, style, renderer, term_colors)
+    if palette.ignore_selection_fg_color() {
+        cell_fg(sq, style, palette, term_colors)
     } else {
-        normalized_to_u8(renderer.named_colors.selection_foreground)
+        normalized_to_u8(palette.named_colors().selection_foreground)
     }
 }
 
 // Decoration sprites (underlines, strikethrough)
 //
-// pre-rasterizes underline/strikethrough sprites into the
-// grayscale atlas and emits them as regular `CellText` entries
-// (`ghostty/src/font/sprite/draw/special.zig`,
-// `ghostty/src/renderer/generic.zig:3074`). We do the same: one sprite
+// Underline/strikethrough sprites are pre-rasterized into the
+// grayscale atlas and emitted as regular `CellText` entries: one sprite
 // per (style, cell_w, thickness) cached in the grid atlas. Z-order is
 // enforced by emit order — underlines before glyphs (draws under),
 // strikethrough after (draws on top).
@@ -399,6 +497,15 @@ enum DecorationStyle {
     DashedUnderline = 3,
     CurlyUnderline = 4,
     Strikethrough = 5,
+    /// Thick underline marking the IME caret on a composition cell.
+    /// Drawn in the terminal background color so it reads against the
+    /// cursor-colored block — a beam there would be cursor-on-cursor
+    /// and invisible.
+    ImeCaretUnderline = 6,
+    /// Vertical beam marking the IME caret one cell past the
+    /// composition, where there is no block behind it; drawn in the
+    /// cursor color against the normal background.
+    ImeCaretBeam = 7,
 }
 
 /// Sentinel font_id base for decoration sprites. Real font_ids come
@@ -410,8 +517,8 @@ const DECORATION_FONT_ID_BASE: u32 = 0xFFFF_FF00;
 /// Sentinel font_id for Glyph Protocol registrations. Pulled directly
 /// in u32 form from `sugarloaf::font::glyph_registry`; lands above the
 /// cursor/decoration ranges and never collides with a real font index.
-/// The atlas `glyph_id` for a registered cell is
-/// `pack_atlas_glyph_id(codepoint, version)`.
+/// The atlas `glyph_id` for a registered cell comes from
+/// [`CustomGlyphIds`].
 use rio_backend::sugarloaf::font::glyph_registry::CUSTOM_GLYPH_FONT_ID_U32;
 
 /// Sentinel font_id base for cursor sprites. Distinct from the
@@ -538,7 +645,7 @@ impl CursorRenderStyle {
 /// cell height. Capped at 2 px so deeply-zoomed cells don't get a
 /// chunky frame / fat bar instead of a cursor hint.
 #[inline]
-fn cursor_thickness(cell_h: u32) -> u32 {
+pub fn cursor_thickness(cell_h: u32) -> u32 {
     (cell_h / 16).clamp(1, 2)
 }
 
@@ -752,7 +859,7 @@ fn decoration_thickness(size_px: f32) -> u32 {
 /// below. Mirrors the spirit of `underline_position` but
 /// simplified — we don't have per-font metrics here.
 #[inline]
-fn underline_gap_below(cell_h: u32) -> u32 {
+pub fn underline_gap_below(cell_h: u32) -> u32 {
     (cell_h / 20).max(1)
 }
 
@@ -889,13 +996,33 @@ fn rasterize_decoration(
             let bearing_y = center_from_bottom as i16 + (thickness as i16 + 1) / 2;
             (bytes, cell_w, thickness, bearing_y)
         }
+        DecorationStyle::ImeCaretUnderline => {
+            // The cursor's underline sprite at doubled thickness: one
+            // rasterizer for both, so a change to the underline
+            // position can't leave the IME caret misaligned with the
+            // underline cursor.
+            let t2 = (thickness * 2).max(2).min(cell_h);
+            let (bytes, w, h, _bearing_x, bearing_y) =
+                rasterize_cursor(CursorSpriteStyle::Underline, cell_w, cell_h, t2);
+            (bytes, w as u32, h as u32, bearing_y)
+        }
+        DecorationStyle::ImeCaretBeam => {
+            // Full-height beam pinned to the cell's left edge, in the
+            // same visual weight as the underline decorations.
+            let w = thickness.max(1).min(cell_w);
+            let bytes = vec![0xFFu8; (w * cell_h) as usize];
+            (bytes, w, cell_h, cell_h as i16)
+        }
     }
 }
 
-/// Look up or insert a decoration sprite into the grid atlas. Key is
-/// (decoration font_id sentinel, cell_w as glyph_id, thickness as
-/// size_bucket) — the same cache that backs regular glyphs, so
-/// decorations ride the grid's glyph-eviction policy for free.
+/// Look up or insert a decoration sprite into the grid atlas. Keyed by
+/// (decoration font_id sentinel, cell_w as glyph_id, thickness+cell_h
+/// as size_bucket) — the same cache that backs regular glyphs, so
+/// decorations ride the grid's glyph-eviction policy for free. Every
+/// decoration's bearing (and the IME beam's height) depends on
+/// `cell_h`, so it must key the sprite or a line-height-only config
+/// reload serves stale-height sprites until eviction.
 fn ensure_decoration_slot(
     grid: &mut GridRenderer,
     style: DecorationStyle,
@@ -906,7 +1033,7 @@ fn ensure_decoration_slot(
     let key = GlyphKey {
         font_id: DECORATION_FONT_ID_BASE + style as u32,
         glyph_id: cell_w,
-        size_bucket: thickness as u16,
+        size_bucket: ((thickness as u16 & 0xF) << 12) | (cell_h.min(0xFFF) as u16),
     };
     if let Some(slot) = grid.lookup_glyph(key) {
         return Some(slot);
@@ -925,38 +1052,31 @@ fn ensure_decoration_slot(
 }
 
 /// Pick the decoration enum value for a cell's `StyleFlags`, or `None`
-/// if the cell has no underline. Bit-test order matches StyleFlags
-/// ordering in `rio-backend/src/crosswords/style.rs`.
+/// if the cell has no underline.
 #[inline]
 fn underline_style_from_flags(flags: StyleFlags) -> Option<DecorationStyle> {
-    if flags.contains(StyleFlags::UNDERLINE) {
-        Some(DecorationStyle::Underline)
-    } else if flags.contains(StyleFlags::DOUBLE_UNDERLINE) {
-        Some(DecorationStyle::DoubleUnderline)
-    } else if flags.contains(StyleFlags::UNDERCURL) {
-        Some(DecorationStyle::CurlyUnderline)
-    } else if flags.contains(StyleFlags::DOTTED_UNDERLINE) {
-        Some(DecorationStyle::DottedUnderline)
-    } else if flags.contains(StyleFlags::DASHED_UNDERLINE) {
-        Some(DecorationStyle::DashedUnderline)
-    } else {
-        None
-    }
+    flags.underline_kind().map(|kind| match kind {
+        UnderlineKind::Single => DecorationStyle::Underline,
+        UnderlineKind::Double => DecorationStyle::DoubleUnderline,
+        UnderlineKind::Curly => DecorationStyle::CurlyUnderline,
+        UnderlineKind::Dotted => DecorationStyle::DottedUnderline,
+        UnderlineKind::Dashed => DecorationStyle::DashedUnderline,
+    })
 }
 
 /// Decoration color: SGR 58 `underline_color` if set, else the cell's
 /// computed fg. `generic.zig:2968`.
 #[inline]
-fn decoration_color(
+fn decoration_color<P: GridPalette>(
     sq: Square,
     style: &rio_backend::crosswords::style::Style,
-    renderer: &Renderer,
+    palette: &P,
     term_colors: &TermColors,
 ) -> [u8; 4] {
     if let Some(uc) = style.underline_color {
-        normalized_to_u8(renderer.compute_color(&uc, style.flags, term_colors))
+        normalized_to_u8(palette.compute_color(&uc, style.flags, term_colors))
     } else {
-        cell_fg(sq, *style, renderer, term_colors)
+        cell_fg(sq, *style, palette, term_colors)
     }
 }
 
@@ -982,10 +1102,10 @@ fn decoration_color(
 /// Selection / hint highlights are applied at the `build_row_bg` slow
 /// path with their own (always opaque) bg colors, so they don't go
 /// through this function.
-pub fn cell_bg(
+pub fn cell_bg<P: GridPalette>(
     sq: Square,
     style: Style,
-    renderer: &Renderer,
+    palette: &P,
     term_colors: &TermColors,
 ) -> [u8; 4] {
     // Alpha for cells that paint an explicit bg. Default = fully
@@ -993,8 +1113,8 @@ pub fn cell_bg(
     // and a transparent window, we multiply by the window opacity so
     // the explicit-bg cells stay proportionally translucent. INVERSE
     // always uses 255.
-    let explicit_bg_alpha = if renderer.opacity_cells {
-        renderer.cell_bg_alpha
+    let explicit_bg_alpha = if palette.opacity_cells() {
+        palette.cell_bg_alpha()
     } else {
         255
     };
@@ -1006,7 +1126,7 @@ pub fn cell_bg(
         }
         ContentTag::BgPalette => {
             let idx = sq.bg_palette_index() as usize;
-            let color = renderer.color(idx, term_colors);
+            let color = palette.color(idx, term_colors);
             let [r, g, b, _] = normalized_to_u8(color);
             [r, g, b, explicit_bg_alpha]
         }
@@ -1030,7 +1150,7 @@ pub fn cell_bg(
             if inverse {
                 std::mem::swap(&mut resolved.fg, &mut resolved.bg);
             }
-            let color = renderer.compute_bg_color(&resolved, term_colors);
+            let color = palette.compute_bg_color(&resolved, term_colors);
             let [r, g, b, _] = normalized_to_u8(color);
             // INVERSE always opaque — keep cursor / inverted text
             // readable regardless of the opacity-cells flag.
@@ -1041,7 +1161,7 @@ pub fn cell_bg(
 }
 
 #[inline]
-fn normalized_to_u8(c: [f32; 4]) -> [u8; 4] {
+pub fn normalized_to_u8(c: [f32; 4]) -> [u8; 4] {
     [
         (c[0].clamp(0.0, 1.0) * 255.0) as u8,
         (c[1].clamp(0.0, 1.0) * 255.0) as u8,
@@ -1051,31 +1171,37 @@ fn normalized_to_u8(c: [f32; 4]) -> [u8; 4] {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn build_row_bg(
+pub fn build_row_bg<P: GridPalette>(
     row: &Row<Square>,
     cols: usize,
-    style_table: &[Style],
-    renderer: &Renderer,
+    row_styles: &[Style],
+    palette: &P,
     term_colors: &TermColors,
     row_sel: Option<RowSelection>,
     row_hints: &[RowHint],
+    preedit: Option<&PreeditRow<'_>>,
     bg_scratch: &mut Vec<CellBg>,
 ) {
     bg_scratch.clear();
 
-    // Fast path: row has no selection and no color-changing hints
-    // (HyperlinkHover only contributes an underline, never bg). The
-    // overwhelming majority of rows in idle terminals hit this path —
-    // strip the per-cell `cell_in_row_sel` / `cell_in_row_hints`
-    // checks and just walk cells.
+    // Block fill behind every composition cell: the frame's resolved
+    // cursor color, so the block and the forced block cursor on the
+    // first composition cell can never be two different colors.
+    let preedit_block_bg = preedit.map(|p| p.block_bg);
+
+    // Fast path: row has no selection, no color-changing hints, and no
+    // composition. (HyperlinkHover only contributes an underline,
+    // never bg.) The overwhelming majority of rows in idle terminals
+    // hit this path — strip the per-cell `cell_in_row_sel` /
+    // `cell_in_row_hints` checks and just walk cells.
     let has_sel = row_sel.is_some();
     let has_color_hints = row_hints.iter().any(|rh| rh.tag != HintTag::HyperlinkHover);
-    if !has_sel && !has_color_hints {
+    if !has_sel && !has_color_hints && preedit.is_none() {
         bg_scratch.reserve(cols);
         for x in 0..cols {
             let sq = row[Column(x)];
             bg_scratch.push(CellBg {
-                rgba: cell_bg(sq, resolve_style(style_table, sq), renderer, term_colors),
+                rgba: cell_bg(sq, resolve_style(row_styles, x), palette, term_colors),
             });
         }
         return;
@@ -1083,17 +1209,19 @@ pub fn build_row_bg(
 
     // Slow path: selection and/or hint highlighting present.
     let sel_bg = if has_sel {
-        Some(normalized_to_u8(renderer.named_colors.selection_background))
+        Some(normalized_to_u8(
+            palette.named_colors().selection_background,
+        ))
     } else {
         None
     };
     let (match_bg, focused_bg) = if has_color_hints {
         (
             Some(normalized_to_u8(
-                renderer.named_colors.search_match_background,
+                palette.named_colors().search_match_background,
             )),
             Some(normalized_to_u8(
-                renderer.named_colors.search_focused_match_background,
+                palette.named_colors().search_focused_match_background,
             )),
         )
     } else {
@@ -1101,29 +1229,39 @@ pub fn build_row_bg(
     };
     for x in 0..cols {
         let sq = row[Column(x)];
-        let style = resolve_style(style_table, sq);
+        let style = resolve_style(row_styles, x);
         let col = x as u16;
-        let rgba = if cell_in_row_sel(row_sel, col) {
-            // Selection bg wins over hint bg and the cell's own bg,
-            // matching `generic.zig:2775-2800` (selection check
-            // runs before highlight check).
-            sel_bg.unwrap_or_else(|| cell_bg(sq, style, renderer, term_colors))
-        } else if let Some(tag) = cell_in_row_hints(row_hints, col) {
-            match tag {
-                HintTag::Focused => focused_bg
-                    .unwrap_or_else(|| cell_bg(sq, style, renderer, term_colors)),
-                HintTag::Match => {
-                    match_bg.unwrap_or_else(|| cell_bg(sq, style, renderer, term_colors))
-                }
-                HintTag::Label => cell_bg(sq, style, renderer, term_colors),
-                // `cell_in_row_hints` filters HyperlinkHover out, but
-                // make the match exhaustive so a future caller can't
-                // accidentally hit a panic.
-                HintTag::HyperlinkHover => cell_bg(sq, style, renderer, term_colors),
-            }
-        } else {
-            cell_bg(sq, style, renderer, term_colors)
+        // The composition wins over selection / hint backgrounds: the
+        // user is actively typing here, that signal reads first. Both
+        // Start and Continuation cells take the fill so wide clusters
+        // span one continuous block.
+        let preedit_here = match (preedit, preedit_block_bg) {
+            (Some(p), Some(bg)) if p.cell(x).is_some() => Some(bg),
+            _ => None,
         };
+        let rgba =
+            if let Some(bg) = preedit_here {
+                bg
+            } else if cell_in_row_sel(row_sel, col) {
+                // Selection bg wins over hint bg and the cell's own bg,
+                // matching `generic.zig:2775-2800` (selection check
+                // runs before highlight check).
+                sel_bg.unwrap_or_else(|| cell_bg(sq, style, palette, term_colors))
+            } else if let Some(tag) = cell_in_row_hints(row_hints, col) {
+                match tag {
+                    HintTag::Focused => focused_bg
+                        .unwrap_or_else(|| cell_bg(sq, style, palette, term_colors)),
+                    HintTag::Match => match_bg
+                        .unwrap_or_else(|| cell_bg(sq, style, palette, term_colors)),
+                    HintTag::Label => cell_bg(sq, style, palette, term_colors),
+                    // `cell_in_row_hints` filters HyperlinkHover out, but
+                    // make the match exhaustive so a future caller can't
+                    // accidentally hit a panic.
+                    HintTag::HyperlinkHover => cell_bg(sq, style, palette, term_colors),
+                }
+            } else {
+                cell_bg(sq, style, palette, term_colors)
+            };
         bg_scratch.push(CellBg { rgba });
     }
 }
@@ -1154,6 +1292,9 @@ struct ShapedGlyph {
 }
 
 struct RunCacheEntry {
+    /// Summed glyph advance, computed once at insert so per-frame
+    /// consumers (the preedit overflow check) never re-walk glyphs.
+    advance: f32,
     /// 64-bit rapidhash of (font_id, size_bucket, style_flags, run bytes).
     /// We key on the hash alone — no stored run string, no equality
     /// check on lookup. `CellCacheTable` pattern
@@ -1175,6 +1316,8 @@ pub struct GridGlyphRasterizer {
     /// (char, route) pair) compared to the cost of mis-rendering.
     font_resolve: FxHashMap<(char, u8, usize), (u32, bool)>,
     ascent_cache: FxHashMap<(u32, u16), i16>,
+    /// Atlas ids for Glyph Protocol rasterisations.
+    custom_glyph_ids: CustomGlyphIds,
     /// `(should_embolden, should_italicize)` per font_id. Read from
     /// `FontData` synthesis flags; matches the rich-text rasterizer's
     /// convention.
@@ -1256,6 +1399,7 @@ impl GridGlyphRasterizer {
         Self {
             font_resolve: FxHashMap::default(),
             ascent_cache: FxHashMap::default(),
+            custom_glyph_ids: CustomGlyphIds::default(),
             synthesis_cache: FxHashMap::default(),
             run_cache: (0..RUN_BUCKET_COUNT)
                 .map(|_| Vec::with_capacity(RUN_BUCKET_SIZE))
@@ -1286,6 +1430,7 @@ impl GridGlyphRasterizer {
     pub fn clear_font_caches(&mut self) {
         self.font_resolve.clear();
         self.ascent_cache.clear();
+        self.custom_glyph_ids = CustomGlyphIds::default();
         self.synthesis_cache.clear();
         for bucket in &mut self.run_cache {
             bucket.clear();
@@ -1328,7 +1473,7 @@ impl GridGlyphRasterizer {
         // image-overlay slices, not text. Resolve them to the primary
         // font as if they were a space, so the run shapes them as an
         // invisible space glyph instead of falling back to a notdef
-        // tofu box. Mirrors ghostty's `font/shaper/run.zig:328-335`.
+        // tofu box.
         if ch == rio_backend::ansi::kitty_virtual::PLACEHOLDER {
             return (rio_backend::sugarloaf::font::FONT_ID_REGULAR as u32, false);
         }
@@ -1484,7 +1629,6 @@ fn is_run_breaker(sq: Square) -> bool {
 /// run text + hash + cluster mapping.
 #[inline(always)]
 fn is_skipped_spacer(sq: Square) -> bool {
-    use rio_backend::crosswords::square::Wide;
     matches!(sq.wide(), Wide::Spacer | Wide::LeadingSpacer)
 }
 
@@ -1495,7 +1639,7 @@ fn is_skipped_spacer(sq: Square) -> bool {
 fn run_cache_get(
     buckets: &mut [Vec<RunCacheEntry>],
     hash: u64,
-) -> Option<&[ShapedGlyph]> {
+) -> Option<&RunCacheEntry> {
     let idx = (hash as usize) & (RUN_BUCKET_COUNT - 1);
     let bucket = &mut buckets[idx];
     let last = bucket.len().checked_sub(1)?;
@@ -1504,7 +1648,7 @@ fn run_cache_get(
             if i != last {
                 bucket[i..=last].rotate_left(1);
             }
-            return Some(&bucket[last].glyphs);
+            return Some(&bucket[last]);
         }
     }
     None
@@ -1559,7 +1703,7 @@ fn shape_run_ct(
                 &handle,
                 size_u16 as f32,
             );
-            m.ascent.round().clamp(i16::MIN as f32, i16::MAX as f32) as i16
+            rounded_ascent_px(m.ascent)
         });
     let ct_glyphs = rio_backend::sugarloaf::font::macos::shape_text_utf16(
         &handle,
@@ -1618,7 +1762,7 @@ fn shape_run_swash(
         .entry((font_id, size_bucket))
         .or_insert_with(|| {
             let m = font_ref.metrics(&[]).scale(size_u16 as f32);
-            m.ascent.round().clamp(i16::MIN as f32, i16::MAX as f32) as i16
+            rounded_ascent_px(m.ascent)
         });
 
     const WGHT_TAG: u32 = u32::from_be_bytes(*b"wght");
@@ -1652,6 +1796,51 @@ fn shape_run_swash(
 
 // Emission
 
+/// Shape the rasterizer's current run scratch, keyed in the run cache
+/// by `hash`, and return `(ascent, summed advance)` for
+/// `(font_id, size_bucket)`; on a miss the shaped glyphs are stored
+/// under `hash` with their advance. `None` means shaping failed (no
+/// font handle). The one shaping-cache protocol, shared by the grid
+/// run path and the preedit path.
+fn shape_cached(
+    rasterizer: &mut GridGlyphRasterizer,
+    hash: u64,
+    font_id: u32,
+    size_u16: u16,
+    size_bucket: u16,
+    font_library: &FontLibrary,
+) -> Option<(i16, f32)> {
+    if let Some(entry) = run_cache_get(&mut rasterizer.run_cache, hash) {
+        // Cache hit: advance stored, ascent in its own cache.
+        let advance = entry.advance;
+        return Some((
+            rasterizer
+                .ascent_cache
+                .get(&(font_id, size_bucket))
+                .copied()
+                .unwrap_or(0),
+            advance,
+        ));
+    }
+    #[cfg(target_os = "macos")]
+    let shaped_opt =
+        shape_run_ct(rasterizer, font_id, size_u16, size_bucket, font_library);
+    #[cfg(not(target_os = "macos"))]
+    let shaped_opt =
+        shape_run_swash(rasterizer, font_id, size_u16, size_bucket, font_library);
+    let (glyphs, ascent_px) = shaped_opt?;
+    let advance: f32 = glyphs.iter().map(|g| g.advance).sum();
+    run_cache_put(
+        &mut rasterizer.run_cache,
+        RunCacheEntry {
+            hash,
+            glyphs,
+            advance,
+        },
+    );
+    Some((ascent_px, advance))
+}
+
 /// Run-level fg emission. Shapes once per run, emits one CellText per
 /// shaped glyph. Works on both macOS (CoreText) and non-macOS (swash).
 ///
@@ -1659,13 +1848,13 @@ fn shape_run_swash(
 /// underlines first (drawn under glyphs), glyphs, then strikethroughs
 /// (drawn on top).
 #[allow(clippy::too_many_arguments)]
-pub fn build_row_fg(
+pub fn build_row_fg<P: GridPalette>(
     row: &Row<Square>,
     cols: usize,
     y: u16,
-    style_table: &[Style],
+    row_styles: &[Style],
     extras_table: &ExtrasMap,
-    renderer: &Renderer,
+    palette: &P,
     term_colors: &TermColors,
     rasterizer: &mut GridGlyphRasterizer,
     grid: &mut GridRenderer,
@@ -1674,6 +1863,7 @@ pub fn build_row_fg(
     cell_h: f32,
     row_sel: Option<RowSelection>,
     row_hints: &[RowHint],
+    preedit: Option<&PreeditRow<'_>>,
     font_library: &FontLibrary,
     route_id: usize,
     // Column of the cursor on this row, or `None` if the cursor isn't
@@ -1702,7 +1892,7 @@ pub fn build_row_fg(
     let has_color_hints = row_hints.iter().any(|rh| rh.tag != HintTag::HyperlinkHover);
     let needs_per_cell_check = has_sel || has_color_hints;
     // Consulted in the per-cell sprite hook and the run-extension break.
-    let use_drawable_chars = renderer.use_drawable_chars();
+    let use_drawable_chars = palette.use_drawable_chars();
 
     // Glyph Protocol registry for *this pane*. One Arc clone per row;
     // the per-cell custom-glyph helper then uses the local handle so
@@ -1719,8 +1909,8 @@ pub fn build_row_fg(
         row,
         cols,
         y,
-        style_table,
-        renderer,
+        row_styles,
+        palette,
         term_colors,
         grid,
         cell_w_u32,
@@ -1728,6 +1918,8 @@ pub fn build_row_fg(
         thickness,
         row_sel,
         row_hints,
+        preedit,
+        glyph_registry.as_ref(),
         fg_scratch,
     );
 
@@ -1743,6 +1935,13 @@ pub fn build_row_fg(
     let mut x: usize = 0;
     while x < max {
         let sq = row[Column(x)];
+        // Composition cells emit in their own pass below (shaped per
+        // grapheme cluster so they can't ligate with terminal text),
+        // and a wide glyph half-covered by the block is dropped whole.
+        if preedit.is_some_and(|p| p.suppresses(sq, x)) {
+            x += 1;
+            continue;
+        }
         if is_run_breaker(sq) {
             x += 1;
             continue;
@@ -1759,7 +1958,7 @@ pub fn build_row_fg(
         let ch = sq.c();
         let run_start_style_id = sq.style_id();
         let run_style_flags =
-            (resolve_style(style_table, sq).flags.bits() & SHAPING_FLAG_MASK) as u8;
+            (resolve_style(row_styles, x).flags.bits() & SHAPING_FLAG_MASK) as u8;
         let (font_id, is_emoji) =
             rasterizer.resolve_font(ch, run_style_flags, font_library, route_id);
 
@@ -1779,9 +1978,9 @@ pub fn build_row_fg(
 
             // fg colour, mirroring the regular emit loop's
             // selection / hint precedence.
-            let style = resolve_style(style_table, sq);
+            let style = resolve_style(row_styles, x);
             let color = if !needs_per_cell_check {
-                cell_fg(sq, style, renderer, term_colors)
+                cell_fg(sq, style, palette, term_colors)
             } else {
                 let is_sel = cell_in_row_sel(row_sel, x as u16);
                 let hint_tag = if is_sel {
@@ -1790,11 +1989,11 @@ pub fn build_row_fg(
                     cell_in_row_hints(row_hints, x as u16)
                 };
                 if is_sel {
-                    cell_fg_selected(sq, style, renderer, term_colors)
+                    cell_fg_selected(sq, style, palette, term_colors)
                 } else if let Some(tag) = hint_tag {
-                    cell_fg_hinted(tag, renderer)
+                    cell_fg_hinted(tag, palette)
                 } else {
-                    cell_fg(sq, style, renderer, term_colors)
+                    cell_fg(sq, style, palette, term_colors)
                 }
             };
 
@@ -1804,27 +2003,35 @@ pub fn build_row_fg(
             // pixels while the grid still treats this codepoint as one
             // logical column. The author is expected to leave that next
             // cell blank (a trailing space) so the overflow lands on
-            // empty space rather than real content.
+            // empty space rather than real content; when it didn't, or
+            // at the grid's edge, the span drops to one cell (§8.5.2).
             if let Some((_, slot, is_color, span)) = ensure_custom_glyph_by_codepoint(
-                grid, registry, ch as u32, cell_w_u32, cell_h, color,
+                grid,
+                rasterizer,
+                registry,
+                ch as u32,
+                cell_w_u32,
+                cell_h,
+                color,
+                custom_glyph_room(row, x, cols),
+                |rasterizer| {
+                    primary_ascent_px(rasterizer, font_library, size_u16, size_bucket)
+                },
             ) {
+                // A registered glyph's render span can overflow into
+                // the next cell: like a wide glyph, drop it while the
+                // composition block covers any cell its ink spans.
+                if preedit.is_some_and(|p| p.covers_ink(x, span as usize)) {
+                    x += 1;
+                    continue;
+                }
                 if slot.w != 0 && slot.h != 0 {
-                    // Center the rasterised glyph in its render-span box
-                    // (`span × cell_w` wide, `cell_h` tall). The raster
-                    // is already contained within that box, so centering
-                    // keeps it inside the span regardless of the
-                    // outline's own bearings. `bearings.x` is the offset
-                    // from the cell's left edge; `bearings.y` is measured
-                    // from the cell *bottom* (the shader flips it), so a
-                    // vertically-centred glyph's top sits at
-                    // `(cell_h + glyph_h) / 2`.
-                    let span_w_px =
-                        (cell_w_u32 * span as u32).min(i16::MAX as u32) as i16;
+                    // The bitmap is exactly the render span by the cell
+                    // height, so its top-left is the cell's. `bearings.y`
+                    // is measured from the cell *bottom* (the shader
+                    // flips it).
                     let cell_h_i16 = cell_h.round().clamp(0.0, i16::MAX as f32) as i16;
-                    let glyph_w = slot.w.min(i16::MAX as u16) as i16;
-                    let glyph_h = slot.h.min(i16::MAX as u16) as i16;
-                    let bearing_x = (span_w_px - glyph_w) / 2;
-                    let bearing_y = (cell_h_i16 + glyph_h) / 2;
+                    let (bearing_x, bearing_y) = (0, cell_h_i16);
 
                     // Colour atlas entries are pre-painted (palette
                     // applied during COLR rasterisation), so the
@@ -1865,9 +2072,9 @@ pub fn build_row_fg(
                 if slot.w != 0 && slot.h != 0 {
                     // fg colour, mirroring the regular emit loop's
                     // selection / hint precedence.
-                    let style = resolve_style(style_table, sq);
+                    let style = resolve_style(row_styles, x);
                     let color = if !needs_per_cell_check {
-                        cell_fg(sq, style, renderer, term_colors)
+                        cell_fg(sq, style, palette, term_colors)
                     } else {
                         let is_sel = cell_in_row_sel(row_sel, x as u16);
                         let hint_tag = if is_sel {
@@ -1876,11 +2083,11 @@ pub fn build_row_fg(
                             cell_in_row_hints(row_hints, x as u16)
                         };
                         if is_sel {
-                            cell_fg_selected(sq, style, renderer, term_colors)
+                            cell_fg_selected(sq, style, palette, term_colors)
                         } else if let Some(tag) = hint_tag {
-                            cell_fg_hinted(tag, renderer)
+                            cell_fg_hinted(tag, palette)
                         } else {
-                            cell_fg(sq, style, renderer, term_colors)
+                            cell_fg(sq, style, palette, term_colors)
                         }
                     };
                     fg_scratch.push(CellText {
@@ -1901,18 +2108,16 @@ pub fn build_row_fg(
         }
 
         let run_start = x;
-        // Sticky style_id — typical syntax-highlighted output has long
-        // stretches of cells sharing one style_id. While it stays equal
-        // we know shape flags match too, so skip the StyleSet vec read
-        // + bits/mask/compare. Mirrors ghostty `font/shaper/run.zig:140`
-        // (`if (prev_cell.style_id == cell.style_id) break :style;`).
+        // Sticky style_id: equal ids imply equal resolved styles (the
+        // per-row styles are resolved from these very ids, and overlay
+        // label cells carry the reserved HINT_LABEL_STYLE_ID), so the
+        // flags comparison only runs on id changes.
         let mut prev_style_id = run_start_style_id;
 
         // Kitty Unicode placeholder shapes as a space — the cell
         // joins the run, the shaper emits an invisible space glyph
         // (no notdef tofu), and the kitty image overlay is drawn on
-        // top to fill the cell. Mirrors ghostty's
-        // `font/shaper/run.zig:264-267`.
+        // top to fill the cell.
         let shape_ch = if ch == rio_backend::ansi::kitty_virtual::PLACEHOLDER {
             ' '
         } else {
@@ -1962,6 +2167,13 @@ pub fn build_row_fg(
         let mut end = x + 1;
         while end < cols {
             let sq2 = row[Column(end)];
+            // Stop before composition cells (taken over by the preedit
+            // pass) and before a wide glyph the block half-covers,
+            // whose shaping would bleed into it (see the run-start
+            // guard).
+            if preedit.is_some_and(|p| p.suppresses(sq2, end)) {
+                break;
+            }
             if is_run_breaker(sq2) {
                 break;
             }
@@ -2029,7 +2241,7 @@ pub fn build_row_fg(
             }
             let style2_id = sq2.style_id();
             if style2_id != prev_style_id {
-                let f = (resolve_style(style_table, sq2).flags.bits() & SHAPING_FLAG_MASK)
+                let f = (resolve_style(row_styles, end).flags.bits() & SHAPING_FLAG_MASK)
                     as u8;
                 if f != run_style_flags {
                     break;
@@ -2092,26 +2304,16 @@ pub fn build_row_fg(
         let hash = rasterizer.run_hasher.finish();
 
         // Shape (cached) and capture ascent for this (font_id, size).
-        let ascent_px = if run_cache_get(&mut rasterizer.run_cache, hash).is_some() {
-            // Cache hit — ascent already stored.
-            rasterizer
-                .ascent_cache
-                .get(&(font_id, size_bucket))
-                .copied()
-                .unwrap_or(0)
-        } else {
-            #[cfg(target_os = "macos")]
-            let shaped_opt =
-                shape_run_ct(rasterizer, font_id, size_u16, size_bucket, font_library);
-            #[cfg(not(target_os = "macos"))]
-            let shaped_opt =
-                shape_run_swash(rasterizer, font_id, size_u16, size_bucket, font_library);
-            let Some((glyphs, ascent_px)) = shaped_opt else {
-                x = end;
-                continue;
-            };
-            run_cache_put(&mut rasterizer.run_cache, RunCacheEntry { hash, glyphs });
-            ascent_px
+        let Some((ascent_px, _)) = shape_cached(
+            rasterizer,
+            hash,
+            font_id,
+            size_u16,
+            size_bucket,
+            font_library,
+        ) else {
+            x = end;
+            continue;
         };
 
         let (synthetic_bold, synthetic_italic) =
@@ -2133,8 +2335,9 @@ pub fn build_row_fg(
         // shaped emoji runs that outgrow 64 slots spill to heap once.
         let mut glyph_emits: SmallVec<[(u16, u16); 64]> = SmallVec::new();
         {
-            let glyphs =
-                run_cache_get(&mut rasterizer.run_cache, hash).expect("just inserted");
+            let glyphs = &run_cache_get(&mut rasterizer.run_cache, hash)
+                .expect("just inserted")
+                .glyphs;
             let mut cell_idx_in_run: u16 = 0;
             // Both platforms record explicit per-cell starts into the
             // shaping buffer (UTF-16 units on macOS, UTF-8 bytes on
@@ -2193,7 +2396,7 @@ pub fn build_row_fg(
             // `grid_col` above.
             let src_col = (grid_col as usize).min(cols.saturating_sub(1));
             let src_sq = row[Column(src_col)];
-            let src_style = resolve_style(style_table, src_sq);
+            let src_style = resolve_style(row_styles, src_col);
             let (atlas, color) = if is_color {
                 // Colour glyphs (emoji) don't take the selection-fg /
                 // hint-fg swap — behaviour for
@@ -2204,7 +2407,7 @@ pub fn build_row_fg(
                 // this row.
                 (
                     CellText::ATLAS_GRAYSCALE,
-                    cell_fg(src_sq, src_style, renderer, term_colors),
+                    cell_fg(src_sq, src_style, palette, term_colors),
                 )
             } else {
                 let is_sel = cell_in_row_sel(row_sel, src_col as u16);
@@ -2216,17 +2419,17 @@ pub fn build_row_fg(
                 if is_sel {
                     (
                         CellText::ATLAS_GRAYSCALE,
-                        cell_fg_selected(src_sq, src_style, renderer, term_colors),
+                        cell_fg_selected(src_sq, src_style, palette, term_colors),
                     )
                 } else if let Some(tag) = hint_tag {
                     // Hint-fg wins over the cell's own fg, matching
                     // `.search` / `.search_selected` branches at
                     // `generic.zig:2829-2833` (the fg picker mirrors bg).
-                    (CellText::ATLAS_GRAYSCALE, cell_fg_hinted(tag, renderer))
+                    (CellText::ATLAS_GRAYSCALE, cell_fg_hinted(tag, palette))
                 } else {
                     (
                         CellText::ATLAS_GRAYSCALE,
-                        cell_fg(src_sq, src_style, renderer, term_colors),
+                        cell_fg(src_sq, src_style, palette, term_colors),
                     )
                 }
             };
@@ -2247,14 +2450,49 @@ pub fn build_row_fg(
         x = end;
     }
 
+    // Phase 2.5: composition pass. Every grapheme cluster shapes as
+    // its own run — never ligating with the surrounding terminal text
+    // — with the foreground forced to the terminal background and
+    // BOOL_IS_CURSOR_GLYPH set, so the glyph reads inverted against
+    // the cursor-colored block painted in `build_row_bg`.
+    if let Some(pre) = preedit {
+        let text_fg = normalized_to_u8(palette.named_colors().background.0);
+        for col in pre.line.start_col..pre.line.end_col().min(cols) {
+            let Some(PreeditCell::Start(cluster)) = pre.cell(col) else {
+                continue;
+            };
+            let reserved_cells = if pre.cell(col + 1) == Some(PreeditCell::Continuation) {
+                2
+            } else {
+                1
+            };
+            emit_preedit_cluster(
+                pre.line.cluster(cluster),
+                col as u16,
+                y,
+                reserved_cells,
+                rasterizer,
+                grid,
+                font_library,
+                route_id,
+                size_u16,
+                size_bucket,
+                cell_w,
+                cell_h,
+                text_fg,
+                fg_scratch,
+            );
+        }
+    }
+
     // Phase 3: strikethrough pass. Emitted last so the strike overlays
     // the glyph.
     emit_strikethroughs(
         row,
         cols,
         y,
-        style_table,
-        renderer,
+        row_styles,
+        palette,
         term_colors,
         grid,
         cell_w_u32,
@@ -2262,17 +2500,318 @@ pub fn build_row_fg(
         thickness,
         row_sel,
         row_hints,
+        preedit,
+        glyph_registry.as_ref(),
         fg_scratch,
     );
+
+    // Phase 4: the IME caret, topmost element of the composition.
+    // On a composition cell it must not be a beam — cursor color on
+    // the cursor-colored block is invisible — so it renders as a
+    // thick underline in the text color instead; past the end of the
+    // composition there is no block, so a beam in the cursor color
+    // reads correctly there.
+    if let Some(pre) = preedit {
+        let caret = match pre.line.caret {
+            PreeditCaret::OnCell(col) => Some((
+                col,
+                DecorationStyle::ImeCaretUnderline,
+                normalized_to_u8(palette.named_colors().background.0),
+            )),
+            PreeditCaret::PastEnd(col) => {
+                Some((col, DecorationStyle::ImeCaretBeam, pre.block_bg))
+            }
+            // The IME asked for no caret (candidate paging).
+            PreeditCaret::Hidden => None,
+        };
+        if let Some((col, style, color)) = caret {
+            if col < cols {
+                emit_preedit_caret(
+                    col as u16, y, grid, cell_w_u32, cell_h_u32, thickness, style, color,
+                    fg_scratch,
+                );
+            }
+            // A caret underline on a wide cluster covers both of its
+            // cells; one cell would underline half the kanji.
+            if matches!(style, DecorationStyle::ImeCaretUnderline)
+                && pre.cell(col + 1) == Some(PreeditCell::Continuation)
+                && col + 1 < cols
+            {
+                emit_preedit_caret(
+                    (col + 1) as u16,
+                    y,
+                    grid,
+                    cell_w_u32,
+                    cell_h_u32,
+                    thickness,
+                    style,
+                    color,
+                    fg_scratch,
+                );
+            }
+        }
+    }
+}
+
+/// Fill the run scratch with `text`, hash it into the composition
+/// cache namespace (the leading "PREE" sentinel keeps it disjoint from
+/// the grid's per-cell keys), shape it (cached), and return
+/// `(hash, ascent, summed advance)`. `None` means no shaping handle.
+fn shape_preedit_text(
+    rasterizer: &mut GridGlyphRasterizer,
+    text: &str,
+    font_id: u32,
+    size_u16: u16,
+    size_bucket: u16,
+    font_library: &FontLibrary,
+) -> Option<(u64, i16, f32)> {
+    #[cfg(target_os = "macos")]
+    {
+        rasterizer.run_utf16_scratch.clear();
+        rasterizer.run_cell_starts.clear();
+        rasterizer
+            .run_cell_starts
+            .push(rasterizer.run_utf16_scratch.len() as u32);
+        let mut buf = [0u16; 2];
+        for ch in text.chars() {
+            rasterizer
+                .run_utf16_scratch
+                .extend_from_slice(ch.encode_utf16(&mut buf));
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        rasterizer.run_str_scratch.clear();
+        rasterizer.run_str_scratch.push_str(text);
+    }
+
+    rasterizer.run_hasher = rapidhash::fast::RapidHasher::default();
+    rasterizer.run_hasher.write_u32(0x5052_4545); // "PREE"
+    for (i, ch) in text.chars().enumerate() {
+        rasterizer.run_hasher.write_u32(ch as u32);
+        rasterizer.run_hasher.write_u32(i as u32);
+    }
+    rasterizer.run_hasher.write_u32(font_id);
+    rasterizer.run_hasher.write_u16(size_bucket);
+    let hash = rasterizer.run_hasher.finish();
+
+    let (ascent_px, advance) = shape_cached(
+        rasterizer,
+        hash,
+        font_id,
+        size_u16,
+        size_bucket,
+        font_library,
+    )?;
+    Some((hash, ascent_px, advance))
+}
+
+/// Shape one grapheme cluster as a standalone run and emit its glyphs
+/// at `(grid_col, y)` with a forced foreground color. Composition
+/// cells always shape in the plain style: composing text shouldn't
+/// inherit bold/italic from whatever prompt segment sat under the
+/// cursor.
+#[allow(clippy::too_many_arguments)]
+fn emit_preedit_cluster(
+    cluster: &str,
+    grid_col: u16,
+    y: u16,
+    reserved_cells: usize,
+    rasterizer: &mut GridGlyphRasterizer,
+    grid: &mut GridRenderer,
+    font_library: &FontLibrary,
+    route_id: usize,
+    size_u16: u16,
+    size_bucket: u16,
+    cell_w: f32,
+    cell_h: f32,
+    text_fg: [u8; 4],
+    fg_scratch: &mut Vec<CellText>,
+) {
+    let Some(base) = cluster.chars().next() else {
+        return;
+    };
+    let run_style_flags = 0u8;
+    let (font_id, is_emoji) =
+        rasterizer.resolve_font(base, run_style_flags, font_library, route_id);
+
+    // Layout reserves 1 or 2 cells per cluster; shaping draws natural
+    // width. Per-char width sums misjudge both directions (a ZWJ emoji
+    // sums to 6 cells yet shapes to ~2, a conjunct sums to 2 yet can
+    // ink 3), so the overflow decision uses the SHAPED advance: a full
+    // cluster overflowing its reserved cells retries as the base char.
+    // A base (or single) char that still overflows draws anyway:
+    // hiding the character the user is actively composing is a worse
+    // artifact than its transient spill next to the block. The
+    // half-cell slack absorbs color-font advance quirks.
+    let max_advance = reserved_cells as f32 * cell_w + cell_w * 0.5;
+    let base_str = &cluster[..base.len_utf8()];
+    let Some((hash, ascent_px, advance)) = shape_preedit_text(
+        rasterizer,
+        cluster,
+        font_id,
+        size_u16,
+        size_bucket,
+        font_library,
+    ) else {
+        return;
+    };
+    let (hash, ascent_px) = if advance <= max_advance || base_str.len() == cluster.len() {
+        (hash, ascent_px)
+    } else {
+        let Some((hash, ascent_px, _)) = shape_preedit_text(
+            rasterizer,
+            base_str,
+            font_id,
+            size_u16,
+            size_bucket,
+            font_library,
+        ) else {
+            return;
+        };
+        (hash, ascent_px)
+    };
+
+    let (synthetic_bold, synthetic_italic) =
+        rasterizer.get_synthesis(font_id, font_library);
+
+    let mut glyph_ids: SmallVec<[u16; 4]> = SmallVec::new();
+    {
+        let glyphs = &run_cache_get(&mut rasterizer.run_cache, hash)
+            .expect("just inserted")
+            .glyphs;
+        for g in glyphs {
+            glyph_ids.push(g.id);
+        }
+    }
+
+    for glyph_id in glyph_ids {
+        let Some((_, slot, is_color)) = ensure_glyph_by_id(
+            rasterizer,
+            grid,
+            font_id,
+            glyph_id,
+            size_bucket,
+            size_u16,
+            cell_h,
+            ascent_px,
+            is_emoji,
+            synthetic_italic,
+            synthetic_bold,
+        ) else {
+            continue;
+        };
+        if slot.w == 0 || slot.h == 0 {
+            continue;
+        }
+        let (atlas, color) = if is_color {
+            (CellText::ATLAS_COLOR, [255, 255, 255, 255])
+        } else {
+            (CellText::ATLAS_GRAYSCALE, text_fg)
+        };
+        fg_scratch.push(CellText {
+            glyph_pos: [slot.x as u32, slot.y as u32],
+            glyph_size: [slot.w as u32, slot.h as u32],
+            bearings: [slot.bearing_x, slot.bearing_y],
+            grid_pos: [grid_col, y],
+            color,
+            atlas,
+            // We computed the inverse foreground ourselves; the shader
+            // must not swap it again on the forced-cursor cell.
+            bools: CellText::BOOL_IS_CURSOR_GLYPH,
+            page: slot.page,
+            _pad: 0,
+        });
+    }
+}
+
+/// Emit the IME caret decoration sprite at `(col, y)`.
+#[allow(clippy::too_many_arguments)]
+fn emit_preedit_caret(
+    col: u16,
+    y: u16,
+    grid: &mut GridRenderer,
+    cell_w: u32,
+    cell_h: u32,
+    thickness: u32,
+    style: DecorationStyle,
+    color: [u8; 4],
+    fg_scratch: &mut Vec<CellText>,
+) {
+    let Some(slot) = ensure_decoration_slot(grid, style, cell_w, cell_h, thickness)
+    else {
+        return;
+    };
+    if slot.w == 0 || slot.h == 0 {
+        return;
+    }
+    fg_scratch.push(CellText {
+        glyph_pos: [slot.x as u32, slot.y as u32],
+        glyph_size: [slot.w as u32, slot.h as u32],
+        bearings: [slot.bearing_x, slot.bearing_y],
+        grid_pos: [col, y],
+        color,
+        atlas: CellText::ATLAS_GRAYSCALE,
+        bools: CellText::BOOL_IS_CURSOR_GLYPH,
+        page: slot.page,
+        _pad: 0,
+    });
+}
+
+/// A registration's render span in cells, given the room at its cell.
+fn custom_glyph_span(declared_width: u8, room: u16) -> u16 {
+    (declared_width as u16).clamp(1, 2).min(room)
+}
+
+/// How many cells a registered glyph at `col` may paint across (§8.5.2):
+/// a `width=2` glyph needs a blank cell to overflow into, which the last
+/// column doesn't have and a client may have failed to leave.
+fn custom_glyph_room(row: &Row<Square>, col: usize, cols: usize) -> u16 {
+    let next_is_blank = col + 1 < cols && {
+        let next = row[Column(col + 1)];
+        !is_skipped_spacer(next)
+            && !next.has_grapheme()
+            && (is_run_breaker(next) || next.c() == ' ')
+    };
+    if next_is_blank {
+        2
+    } else {
+        1
+    }
+}
+
+/// Whether a registered custom glyph's render span reaches the
+/// composition block from `col`: the fg pass drops such a glyph, so
+/// its decorations must vanish with it. One predicate for both
+/// decoration emitters; [`custom_glyph_span`] is the span rule.
+/// The `covers_ink(col, 2)` prefilter keeps the registry (an RwLock)
+/// out of cells that are not next to the block, and callers run this
+/// only after the cell is known to carry a decoration.
+fn custom_glyph_ink_covered(
+    pre: &PreeditRow<'_>,
+    registry: Option<&rio_backend::sugarloaf::font::glyph_registry::GlyphRegistry>,
+    sq: Square,
+    col: usize,
+    row: &Row<Square>,
+    cols: usize,
+) -> bool {
+    let Some(registry) = registry else {
+        return false;
+    };
+    pre.covers_ink(col, 2)
+        && registry.get(sq.c() as u32).is_some_and(|entry| {
+            let room = custom_glyph_room(row, col, cols);
+            pre.covers_ink(col, custom_glyph_span(entry.width, room) as usize)
+        })
 }
 
 #[allow(clippy::too_many_arguments)]
-fn emit_underlines(
+fn emit_underlines<P: GridPalette>(
     row: &Row<Square>,
     cols: usize,
     y: u16,
-    style_table: &[Style],
-    renderer: &Renderer,
+    row_styles: &[Style],
+    palette: &P,
     term_colors: &TermColors,
     grid: &mut GridRenderer,
     cell_w: u32,
@@ -2280,11 +2819,19 @@ fn emit_underlines(
     thickness: u32,
     row_sel: Option<RowSelection>,
     row_hints: &[RowHint],
+    preedit: Option<&PreeditRow<'_>>,
+    glyph_registry: Option<&rio_backend::sugarloaf::font::glyph_registry::GlyphRegistry>,
     fg_scratch: &mut Vec<CellText>,
 ) {
     for x in 0..cols {
         let sq = row[Column(x)];
-        let style = resolve_style(style_table, sq);
+        // Composing text takes no decorations from whatever sat under
+        // it, and either half of a wide glyph the fg pass dropped must
+        // not leave a floating decoration next to the block.
+        if preedit.is_some_and(|p| p.suppresses(sq, x)) {
+            continue;
+        }
+        let style = resolve_style(row_styles, x);
         let col = x as u16;
         // SGR underline (UNDER, double, curly, …) wins over the
         // hover-only forced underline. When the cell has no SGR
@@ -2298,6 +2845,11 @@ fn emit_underlines(
             }
             None => continue,
         };
+        if preedit.is_some_and(|p| {
+            custom_glyph_ink_covered(p, glyph_registry, sq, x, row, cols)
+        }) {
+            continue;
+        }
         let Some(slot) = ensure_decoration_slot(grid, deco, cell_w, cell_h, thickness)
         else {
             continue;
@@ -2310,18 +2862,18 @@ fn emit_underlines(
             // it stays visible against the selection bg. SGR 58 is
             // suppressed here — a theme's selection_foreground
             // overrides per-cell decoration color.
-            cell_fg_selected(sq, style, renderer, term_colors)
+            cell_fg_selected(sq, style, palette, term_colors)
         } else if let Some(tag) = cell_in_row_hints(row_hints, col) {
             // Same reasoning as selection: underline inside a hint
             // should stay legible on the hint bg.
-            cell_fg_hinted(tag, renderer)
+            cell_fg_hinted(tag, palette)
         } else if hover_force {
             // Hover-only forced underline: use the cell fg so the
             // underline tracks the hyperlink text color (matches
             // hyperlink hover affordance).
-            cell_fg(sq, style, renderer, term_colors)
+            cell_fg(sq, style, palette, term_colors)
         } else {
-            decoration_color(sq, &style, renderer, term_colors)
+            decoration_color(sq, &style, palette, term_colors)
         };
         fg_scratch.push(CellText {
             glyph_pos: [slot.x as u32, slot.y as u32],
@@ -2338,12 +2890,12 @@ fn emit_underlines(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn emit_strikethroughs(
+fn emit_strikethroughs<P: GridPalette>(
     row: &Row<Square>,
     cols: usize,
     y: u16,
-    style_table: &[Style],
-    renderer: &Renderer,
+    row_styles: &[Style],
+    palette: &P,
     term_colors: &TermColors,
     grid: &mut GridRenderer,
     cell_w: u32,
@@ -2351,12 +2903,25 @@ fn emit_strikethroughs(
     thickness: u32,
     row_sel: Option<RowSelection>,
     row_hints: &[RowHint],
+    preedit: Option<&PreeditRow<'_>>,
+    glyph_registry: Option<&rio_backend::sugarloaf::font::glyph_registry::GlyphRegistry>,
     fg_scratch: &mut Vec<CellText>,
 ) {
     for x in 0..cols {
         let sq = row[Column(x)];
-        let style = resolve_style(style_table, sq);
+        // Composing text takes no decorations from whatever sat under
+        // it, and either half of a wide glyph the fg pass dropped must
+        // not leave a floating decoration next to the block.
+        if preedit.is_some_and(|p| p.suppresses(sq, x)) {
+            continue;
+        }
+        let style = resolve_style(row_styles, x);
         if !style.flags.contains(StyleFlags::STRIKEOUT) {
+            continue;
+        }
+        if preedit.is_some_and(|p| {
+            custom_glyph_ink_covered(p, glyph_registry, sq, x, row, cols)
+        }) {
             continue;
         }
         let Some(slot) = ensure_decoration_slot(
@@ -2375,11 +2940,11 @@ fn emit_strikethroughs(
         // Strikethrough always uses the cell fg (there's no SGR for
         // a separate strike color, matching ).
         let color = if cell_in_row_sel(row_sel, col) {
-            cell_fg_selected(sq, style, renderer, term_colors)
+            cell_fg_selected(sq, style, palette, term_colors)
         } else if let Some(tag) = cell_in_row_hints(row_hints, col) {
-            cell_fg_hinted(tag, renderer)
+            cell_fg_hinted(tag, palette)
         } else {
-            cell_fg(sq, style, renderer, term_colors)
+            cell_fg(sq, style, palette, term_colors)
         };
         fg_scratch.push(CellText {
             glyph_pos: [slot.x as u32, slot.y as u32],
@@ -2460,20 +3025,132 @@ fn ensure_glyph_by_id(
     Some((key, slot, is_color))
 }
 
+/// A font's ascent as the whole pixels the grid places text by.
+#[inline]
+fn rounded_ascent_px(ascent: f32) -> i16 {
+    ascent.round().clamp(i16::MIN as f32, i16::MAX as f32) as i16
+}
+
+/// The primary font's ascent at this size: where text sits in the cell.
+fn primary_ascent_px(
+    rasterizer: &mut GridGlyphRasterizer,
+    font_library: &FontLibrary,
+    size_u16: u16,
+    size_bucket: u16,
+) -> Option<i16> {
+    let font_id = rio_backend::sugarloaf::font::FONT_ID_REGULAR;
+    let key = (font_id as u32, size_bucket);
+    if let Some(ascent) = rasterizer.ascent_cache.get(&key) {
+        return Some(*ascent);
+    }
+    #[cfg(target_os = "macos")]
+    let ascent = rio_backend::sugarloaf::font::macos::font_metrics(
+        &font_library.ct_font(font_id)?,
+        size_u16 as f32,
+    )
+    .ascent;
+    #[cfg(not(target_os = "macos"))]
+    let ascent = {
+        let data = font_library.inner.read().get_data(&font_id)?;
+        let font = rio_backend::sugarloaf::swash::FontRef {
+            data: data.0.as_ref(),
+            offset: data.1,
+            key: data.2,
+        };
+        font.metrics(&[]).scale(size_u16 as f32).ascent
+    };
+    let ascent = rounded_ascent_px(ascent);
+    rasterizer.ascent_cache.insert(key, ascent);
+    Some(ascent)
+}
+
+/// Everything one rasterisation of a registration depends on, exactly.
+/// The foreground counts only for payloads whose paint graph asks for it.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct CustomGlyphRaster {
+    codepoint: u32,
+    /// The registration this bitmap came from, so an overwrite never
+    /// serves the old outline.
+    registration: u32,
+    /// Render span in pixels: the bitmap is exactly this wide.
+    span_w: u16,
+    cell_h: u16,
+    /// Text baseline in pixels from the cell top, for baseline-aligned
+    /// glyphs.
+    baseline: i16,
+    foreground: [u8; 4],
+}
+
+fn custom_glyph_raster(
+    codepoint: u32,
+    entry: &rio_backend::sugarloaf::font::glyph_registry::RegisteredGlyph,
+    span_w_px: u16,
+    cell_h_px: u16,
+    baseline_px: i16,
+    foreground_rgba: [u8; 4],
+) -> CustomGlyphRaster {
+    let uses_foreground = *entry.render_state.uses_foreground.get_or_init(|| {
+        rio_backend::sugarloaf::glyph_protocol::payload_uses_foreground(&entry.payload)
+    });
+    CustomGlyphRaster {
+        codepoint,
+        registration: entry.version,
+        span_w: span_w_px,
+        cell_h: cell_h_px,
+        baseline: baseline_px,
+        foreground: if uses_foreground {
+            foreground_rgba
+        } else {
+            [0; 4]
+        },
+    }
+}
+
+/// How many rasterisations [`CustomGlyphIds`] remembers. Above the 1024
+/// registrations a session can hold, so a steady screen never hits it.
+const MAX_CUSTOM_GLYPH_IDS: usize = 4096;
+
+/// Maps a Glyph Protocol rasterisation to an atlas id. Every text glyph
+/// hashes `GlyphKey`, so it stays small and registered glyphs pay for
+/// their larger identity only when one is actually drawn.
+#[derive(Default)]
+struct CustomGlyphIds {
+    ids: FxHashMap<CustomGlyphRaster, u32>,
+    next: u32,
+}
+
+impl CustomGlyphIds {
+    /// An id is never reused, so forgetting them all is always safe: the
+    /// worst outcome is drawing a glyph again. That is what bounds the
+    /// map when an application re-registers glyphs forever.
+    fn key(&mut self, raster: CustomGlyphRaster) -> GlyphKey {
+        if self.ids.len() >= MAX_CUSTOM_GLYPH_IDS && !self.ids.contains_key(&raster) {
+            self.ids.clear();
+        }
+        let next = &mut self.next;
+        let glyph_id = *self.ids.entry(raster).or_insert_with(|| {
+            let id = *next;
+            *next = next.wrapping_add(1);
+            id
+        });
+        GlyphKey {
+            font_id: CUSTOM_GLYPH_FONT_ID_U32,
+            glyph_id,
+            size_bucket: 0,
+        }
+    }
+}
+
 /// Look up or rasterise a Glyph Protocol registration into the grid
-/// atlas. The atlas key combines the codepoint with the registration's
-/// `version` (bumped on every register/clear) so re-registering the
-/// same codepoint never serves a stale rasterisation. Each unique
-/// (codepoint × version × pixel size) combination owns one atlas slot;
-/// previous-version slots become unreachable and the atlas LRU evicts
-/// them in due course.
+/// atlas. See [`CustomGlyphRaster`] for what identifies a slot; slots of
+/// earlier registrations become unreachable and go when the atlas next
+/// fills and is cleared.
 ///
-/// `ascent_px` matches the primary font's ascent at the same size
-/// bucket — Glyph Protocol payloads have no font-of-their-own, so we
-/// align registered glyphs to the surrounding text baseline. A more
-/// faithful rendering would walk the registered outline's bbox to
-/// compute per-glyph bearings, but for icon-style PUA glyphs the
-/// primary-font baseline produces the expected appearance.
+/// `max_span` is [`custom_glyph_room`] for this cell.
+///
+/// `primary_ascent` yields the primary font's ascent, which is where
+/// text sits in the cell. It is only called for a registration using
+/// `align=_,baseline`.
 ///
 /// `registry` is the active terminal's glyph registry, cloned once
 /// per row by `build_row_fg`. Passing it in (instead of going through
@@ -2484,49 +3161,52 @@ fn ensure_glyph_by_id(
 /// resolution and render, or when rasterisation produces no pixels
 /// (zero-area outline, malformed COLR, etc.). On success the 4th tuple
 /// element is the declared render span in cells (1 or 2) so the caller
-/// can center the glyph across its overflow box.
+/// can tell which cells its ink covers.
 #[allow(clippy::too_many_arguments)]
 fn ensure_custom_glyph_by_codepoint(
     grid: &mut GridRenderer,
+    rasterizer: &mut GridGlyphRasterizer,
     registry: &rio_backend::sugarloaf::font::glyph_registry::GlyphRegistry,
     codepoint: u32,
     cell_w_u32: u32,
     cell_h: f32,
     foreground_rgba: [u8; 4],
+    max_span: u16,
+    primary_ascent: impl FnOnce(&mut GridGlyphRasterizer) -> Option<i16>,
 ) -> Option<(GlyphKey, AtlasSlot, bool, u16)> {
-    use rio_backend::sugarloaf::font::glyph_registry::pack_atlas_glyph_id;
+    use rio_backend::sugarloaf::font::glyph_registry::GlyphAlignV;
+    use std::sync::atomic::Ordering;
 
     // Fetch first so we know the registration's version + declared
     // width. The lookup happens under the registry's RwLock read; the
     // entry's payload is cloned out so the lock drops before tiny-skia.
     let entry = registry.get(codepoint)?;
+    if entry.render_state.unrenderable.load(Ordering::Relaxed) {
+        return None;
+    }
 
     // The declared `width` is a render hint: the glyph rasterises into a
     // `span × cell_w` box and overflows rightward in pixels. The grid
     // still treats the codepoint as one logical column (no cell was
     // reserved), so this is purely visual. Clamp to the protocol's 1..=2.
-    let span = (entry.width as u16).clamp(1, 2);
+    let span = custom_glyph_span(entry.width, max_span);
     let span_w_px = (cell_w_u32 * span as u32).min(u16::MAX as u32) as u16;
     let cell_h_px = cell_h.round().clamp(0.0, u16::MAX as f32) as u16;
-    let cell_w_px = cell_w_u32.min(u16::MAX as u32) as u16;
-    // The cached slot is now a pure function of (cp, version, upm,
-    // scale) — the bitmap and its raster-intrinsic bearings depend only
-    // on the scale `min(span_w, cell_h)/upm`, and `upm`/version ride in
-    // `glyph_id`. So the key only has to capture the geometry that feeds
-    // the scale: cell_w, cell_h and the 1-vs-2-cell span. Pack them the
-    // same way the cursor sprite key does (span in bit 15, low cell_w
-    // bits in 12..15, cell_h in the low 12) so a line-height-only change
-    // re-keys instead of serving a stale raster. (Within a font family
-    // cell_h pins cell_w, so the 3 low cell_w bits are ample.) The font
-    // ascent is no longer part of the slot — it's applied per-emit — so
-    // it can't alias here.
-    let key = GlyphKey {
-        font_id: CUSTOM_GLYPH_FONT_ID_U32,
-        glyph_id: pack_atlas_glyph_id(codepoint, entry.version),
-        size_bucket: (((span >= 2) as u16) << 15)
-            | ((cell_w_px & 0x7) << 12)
-            | (cell_h_px & 0xFFF),
+    if span_w_px == 0 || cell_h_px == 0 {
+        return None;
+    }
+    let baseline_px = match entry.layout.align_v {
+        GlyphAlignV::Baseline => primary_ascent(rasterizer)?,
+        _ => 0,
     };
+    let key = rasterizer.custom_glyph_ids.key(custom_glyph_raster(
+        codepoint,
+        &entry,
+        span_w_px,
+        cell_h_px,
+        baseline_px,
+        foreground_rgba,
+    ));
     if let Some(slot) = grid.lookup_glyph(key) {
         return Some((key, slot, false, span));
     }
@@ -2534,18 +3214,23 @@ fn ensure_custom_glyph_by_codepoint(
         return Some((key, slot, true, span));
     }
 
-    let raster = rio_backend::sugarloaf::glyph_protocol::rasterize_payload(
+    let Some(raster) = rio_backend::sugarloaf::glyph_protocol::rasterize_payload(
         &entry.payload,
         entry.upm,
         span_w_px,
         cell_h_px,
         foreground_rgba,
-    )?;
+        &entry.layout,
+        baseline_px as f32,
+    ) else {
+        // The geometry is valid, so the payload itself can't be drawn.
+        entry
+            .render_state
+            .unrenderable
+            .store(true, Ordering::Relaxed);
+        return None;
+    };
 
-    // Bearings are NOT baked into the cached slot: the caller centers
-    // the glyph in its cell box from `slot.w/h` + the cell metrics at
-    // emit time, so placement always tracks the current geometry and
-    // the slot stays a pure (cp, version, scale) → bitmap mapping.
     let raster_in = RasterizedGlyph {
         width: raster.width,
         height: raster.height,
@@ -2698,7 +3383,6 @@ fn rasterize_glyph_native(
 #[cfg(test)]
 mod hint_label_tests {
     use super::*;
-    use crate::context::renderable::HintLabel;
 
     fn label(row: i32, col: usize, ch: char, is_first: bool) -> HintLabel {
         HintLabel {
@@ -2709,38 +3393,46 @@ mod hint_label_tests {
     }
 
     #[test]
-    fn push_hint_label_styles_appends_two_bold_badges() {
+    fn hint_label_styles_are_bold_badges() {
         use rio_backend::config::colors::ColorRgb;
-        let mut table = vec![Style::default()];
         let fg = [0.1, 0.1, 0.1, 1.0];
         let bg = [1.0, 0.5, 0.0, 1.0];
-        let base = push_hint_label_styles(&mut table, fg, bg);
-        assert_eq!(base, 1);
-        assert_eq!(table.len(), 3);
-        assert!(table[1].flags.contains(StyleFlags::BOLD));
-        assert!(table[2].flags.contains(StyleFlags::BOLD));
-        assert_eq!(table[1].bg, AnsiColor::Spec(ColorRgb::from_color_arr(bg)));
+        let (first, rest) = hint_label_styles(fg, bg);
+        assert!(first.flags.contains(StyleFlags::BOLD));
+        assert!(rest.flags.contains(StyleFlags::BOLD));
+        assert_eq!(first.bg, AnsiColor::Spec(ColorRgb::from_color_arr(bg)));
         assert_eq!(
-            table[2].bg,
+            rest.bg,
             AnsiColor::Spec(ColorRgb::from_color_arr([0.8, 0.4, 0.0, 1.0]))
         );
     }
 
     #[test]
     fn overlay_substitutes_label_squares_on_matching_row_only() {
+        let fg = [0.1, 0.1, 0.1, 1.0];
+        let bg = [1.0, 0.5, 0.0, 1.0];
+        let (first_style, rest_style) = hint_label_styles(fg, bg);
+        let pair = (first_style, rest_style);
         let row: Row<Square> = Row::new(10);
+        let row_styles = vec![Style::default(); 10];
         let labels = [label(3, 2, 'j', true), label(3, 3, 'f', false)];
         let mut hints = Vec::new();
 
-        assert!(overlay_hint_labels(&row, &labels, 2, 0, 5, &mut hints).is_none());
+        assert!(
+            overlay_hint_labels(&row, &row_styles, &labels, 2, 0, pair, &mut hints)
+                .is_none()
+        );
         assert!(hints.is_empty());
 
-        let overlaid = overlay_hint_labels(&row, &labels, 3, 0, 5, &mut hints).unwrap();
+        let (overlaid, styles) =
+            overlay_hint_labels(&row, &row_styles, &labels, 3, 0, pair, &mut hints)
+                .unwrap();
         assert_eq!(overlaid[Column(2)].c(), 'j');
-        assert_eq!(overlaid[Column(2)].style_id(), 5);
+        assert_eq!(styles[2], first_style);
         assert_eq!(overlaid[Column(3)].c(), 'f');
-        assert_eq!(overlaid[Column(3)].style_id(), 6);
+        assert_eq!(styles[3], rest_style);
         assert_eq!(overlaid[Column(4)].c(), row[Column(4)].c());
+        assert_eq!(styles[4], Style::default());
         assert_eq!(hints.len(), 2);
         assert!(hints.iter().all(|h| h.tag == HintTag::Label));
         assert_eq!(cell_in_row_hints(&hints, 2), Some(HintTag::Label));
@@ -2751,18 +3443,140 @@ mod hint_label_tests {
             hi: 9,
             tag: HintTag::Match,
         }];
-        overlay_hint_labels(&row, &labels, 3, 0, 5, &mut hints).unwrap();
+        overlay_hint_labels(&row, &row_styles, &labels, 3, 0, pair, &mut hints).unwrap();
         assert_eq!(cell_in_row_hints(&hints, 2), Some(HintTag::Label));
         assert_eq!(cell_in_row_hints(&hints, 5), Some(HintTag::Match));
 
         let mut hints = Vec::new();
-        assert!(overlay_hint_labels(&row, &labels, 3, 2, 5, &mut hints).is_none());
-        assert!(overlay_hint_labels(&row, &labels, 5, 2, 5, &mut hints).is_some());
+        assert!(
+            overlay_hint_labels(&row, &row_styles, &labels, 3, 2, pair, &mut hints)
+                .is_none()
+        );
+        assert!(
+            overlay_hint_labels(&row, &row_styles, &labels, 5, 2, pair, &mut hints)
+                .is_some()
+        );
 
         let oob = [label(3, 99, 'x', true)];
         let mut hints = Vec::new();
-        assert!(overlay_hint_labels(&row, &oob, 3, 0, 5, &mut hints).is_none());
+        assert!(
+            overlay_hint_labels(&row, &row_styles, &oob, 3, 0, pair, &mut hints)
+                .is_none()
+        );
         assert!(hints.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod preedit_suppression_tests {
+    use super::*;
+    use preedit::{PreeditCursor, PreeditLine};
+
+    /// Shape `text` through the REAL production path
+    /// (`shape_preedit_text`, the fn `emit_preedit_cluster` calls) and
+    /// return the summed advance: exactly the quantity the composed-
+    /// cluster overflow fallback keys on, from the same code.
+    fn shaped_advance(
+        r: &mut GridGlyphRasterizer,
+        lib: &FontLibrary,
+        text: &str,
+        size: u16,
+    ) -> Option<f32> {
+        let base = text.chars().next()?;
+        let (font_id, _) = r.resolve_font(base, 0, lib, 0);
+        shape_preedit_text(r, text, font_id, size, size, lib)
+            .map(|(_, _, advance)| advance)
+    }
+
+    /// A ZWJ emoji must fit its 2 reserved cells under the shaped-
+    /// advance overflow rule, or IME candidate selection would degrade
+    /// it to the base person glyph. Per-char width sums say 6 cells;
+    /// the shaped advance is the truth this pins.
+    #[test]
+    fn zwj_emoji_shaped_advance_fits_reserved_cells() {
+        let font_library = FontLibrary::default();
+        let mut r = GridGlyphRasterizer::new();
+        let size: u16 = 28;
+        let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}";
+        let Some(family_advance) = shaped_advance(&mut r, &font_library, family, size)
+        else {
+            // No shaping handle for this font in the environment:
+            // nothing to measure.
+            return;
+        };
+        assert!(family_advance > 0.0);
+
+        // In a monospace font every narrow advance IS the cell width.
+        // Skip like the emoji guard above when the primary font has no
+        // shaping handle in this environment.
+        let Some(cell_w) = shaped_advance(&mut r, &font_library, "m", size) else {
+            return;
+        };
+        // Reserved 2 cells + the fallback's half-cell slack.
+        let max_advance = 2.0 * cell_w + cell_w * 0.5;
+        // Strict only where CI ships a real emoji font (Apple Color
+        // Emoji); a fontless Linux container may shape to notdef with
+        // arbitrary metrics.
+        #[cfg(target_os = "macos")]
+        assert!(
+            family_advance <= max_advance,
+            "family emoji advance {family_advance} exceeds {max_advance}: \
+             the IME composition would degrade it to the base glyph"
+        );
+        #[cfg(not(target_os = "macos"))]
+        let _ = max_advance;
+    }
+
+    /// `covers_ink` is the one predicate every fg emitter consults to
+    /// drop ink that would land on the composition block (wide glyphs
+    /// whose spacer sits under it, custom glyphs whose render span
+    /// reaches into it).
+    #[test]
+    fn covers_ink_spans() {
+        // Block occupies columns 4..8 ("日本" at cursor col 4).
+        let line = PreeditLine::new("日本", PreeditCursor::Byte(6), 0, 4, 80).unwrap();
+        let pre = PreeditRow {
+            line: &line,
+            block_bg: [0; 4],
+        };
+        // One-cell ink left of the block never triggers.
+        assert!(!pre.covers_ink(3, 1));
+        // Two-cell ink at column 3 reaches the block's first cell.
+        assert!(pre.covers_ink(3, 2));
+        // Inside the block.
+        assert!(pre.covers_ink(5, 1));
+        // Ink starting at the block's end is clear of it.
+        assert!(!pre.covers_ink(8, 2));
+    }
+
+    /// A wide pair half-covered by the block suppresses BOTH halves,
+    /// whichever half the block touches: glyphs and decorations vanish
+    /// together, never a floating underline under an empty half-cell.
+    #[test]
+    fn suppresses_covers_half_covered_wide_pairs() {
+        // Block occupies columns 4..8 ("日本" at cursor col 4).
+        let line = PreeditLine::new("日本", PreeditCursor::Byte(6), 0, 4, 80).unwrap();
+        let pre = PreeditRow {
+            line: &line,
+            block_bg: [0; 4],
+        };
+        let narrow = Square::default();
+        let mut wide = Square::default();
+        wide.set_wide(Wide::Wide);
+        let mut spacer = Square::default();
+        spacer.set_wide(Wide::Spacer);
+
+        // Plain cells: only covered columns suppress.
+        assert!(!pre.suppresses(narrow, 3));
+        assert!(pre.suppresses(narrow, 4));
+        // Wide base at 3: its spacer at 4 is under the block.
+        assert!(pre.suppresses(wide, 3));
+        assert!(!pre.suppresses(wide, 1));
+        // Spacer at 8: its base at 7 is under the block.
+        assert!(pre.suppresses(spacer, 8));
+        assert!(!pre.suppresses(spacer, 9));
+        // Column 0 spacer never underflows.
+        assert!(!pre.suppresses(spacer, 0));
     }
 }
 
@@ -2819,59 +3633,157 @@ mod cluster_text_tests {
 }
 
 #[cfg(test)]
-mod cell_bg_tests {
+mod custom_glyph_tests {
     use super::*;
-    use rio_backend::config::colors::ColorRgb;
-    use rio_backend::config::Config;
+    use rio_backend::crosswords::square::CellFlags;
+    use rio_backend::sugarloaf::font::glyph_registry::{
+        GlyphLayout, GlyphRegistry, StoredPayload,
+    };
 
-    /// End-to-end guard for the tmux faint-text regression: tmux
-    /// re-emits the pane's OSC 11 as an explicit SGR 48 on every cell,
-    /// so a faint cell arrived as `Spec(bg) + DIM` and was painted at
-    /// `bg * DIM_FACTOR`, a dark block against the field around it.
-    #[test]
-    fn dim_cell_paints_its_explicit_background_unchanged() {
-        let renderer = Renderer::new(&Config::default());
-        let colors = TermColors::default();
-        let sq = Square::from_char('x');
-        let bg = ColorRgb {
-            r: 0x28,
-            g: 0x2c,
-            b: 0x34,
-        };
-        let style = Style {
-            bg: AnsiColor::Spec(bg),
-            ..Style::default()
-        };
+    const CP: u32 = 0xE0A0;
+    const RED: [u8; 4] = [255, 0, 0, 255];
+    const BLUE: [u8; 4] = [0, 0, 255, 255];
 
-        let plain = cell_bg(sq, style, &renderer, &colors);
-        let dimmed = cell_bg(
-            sq,
-            Style {
-                flags: StyleFlags::DIM,
-                ..style
-            },
-            &renderer,
-            &colors,
-        );
-
-        assert_eq!(plain, [0x28, 0x2c, 0x34, 255]);
-        assert_eq!(dimmed, plain);
+    fn colour() -> StoredPayload {
+        StoredPayload::ColrV1 {
+            glyphs: Vec::new(),
+            colr: Vec::new(),
+            cpal: Vec::new(),
+        }
     }
 
-    /// A faint cell that never had its background set still paints
-    /// nothing, so window transparency keeps showing through.
-    #[test]
-    fn dim_cell_with_default_background_stays_unpainted() {
-        let renderer = Renderer::new(&Config::default());
-        let colors = TermColors::default();
-        let style = Style {
-            flags: StyleFlags::DIM,
-            ..Style::default()
-        };
+    fn key(registry: &GlyphRegistry, foreground: [u8; 4]) -> CustomGlyphRaster {
+        custom_glyph_raster(CP, &registry.get(CP).unwrap(), 10, 20, 0, foreground)
+    }
 
-        assert_eq!(
-            cell_bg(Square::from_char('x'), style, &renderer, &colors),
-            [0, 0, 0, 0]
+    fn raster(codepoint: u32) -> CustomGlyphRaster {
+        CustomGlyphRaster {
+            codepoint,
+            registration: 0,
+            span_w: 10,
+            cell_h: 20,
+            baseline: 0,
+            foreground: [0; 4],
+        }
+    }
+
+    #[test]
+    fn text_glyph_keys_carry_nothing_for_the_protocol() {
+        assert_eq!(std::mem::size_of::<GlyphKey>(), 12);
+    }
+
+    #[test]
+    fn a_raster_keeps_its_id_and_different_ones_never_share() {
+        let mut ids = CustomGlyphIds::default();
+        let first = ids.key(raster(1));
+        assert_eq!(ids.key(raster(1)), first);
+        assert_ne!(ids.key(raster(2)), first);
+    }
+
+    #[test]
+    fn the_id_table_is_bounded_and_ids_are_not_reused_after_it_empties() {
+        let mut ids = CustomGlyphIds::default();
+        let first = ids.key(raster(0));
+        for codepoint in 1..=MAX_CUSTOM_GLYPH_IDS as u32 {
+            ids.key(raster(codepoint));
+        }
+        assert!(ids.ids.len() <= MAX_CUSTOM_GLYPH_IDS);
+        assert_ne!(
+            ids.key(raster(0)),
+            first,
+            "a forgotten raster gets a new id"
         );
+    }
+
+    #[test]
+    fn only_a_payload_that_uses_the_foreground_is_keyed_by_it() {
+        for (uses, differs) in [(true, true), (false, false)] {
+            let registry = GlyphRegistry::new();
+            registry
+                .register(CP, colour(), 1000, 1, GlyphLayout::default())
+                .unwrap();
+            let entry = registry.get(CP).unwrap();
+            entry.render_state.uses_foreground.set(uses).unwrap();
+            assert_eq!(key(&registry, RED) != key(&registry, BLUE), differs);
+        }
+    }
+
+    #[test]
+    fn alpha_masks_share_one_slot_across_foregrounds() {
+        let registry = GlyphRegistry::new();
+        registry
+            .register(
+                CP,
+                StoredPayload::glyf(vec![1]),
+                1000,
+                1,
+                GlyphLayout::default(),
+            )
+            .unwrap();
+        assert_eq!(key(&registry, RED), key(&registry, BLUE));
+    }
+
+    #[test]
+    fn every_registration_gets_its_own_key_past_any_small_window() {
+        let registry = GlyphRegistry::new();
+        registry
+            .register(
+                CP,
+                StoredPayload::glyf(vec![1]),
+                1000,
+                1,
+                GlyphLayout::default(),
+            )
+            .unwrap();
+        let first = key(&registry, RED);
+        for _ in 0..4096 {
+            registry
+                .register(
+                    CP,
+                    StoredPayload::glyf(vec![1]),
+                    1000,
+                    1,
+                    GlyphLayout::default(),
+                )
+                .unwrap();
+            assert_ne!(key(&registry, RED), first);
+        }
+    }
+
+    #[test]
+    fn keys_track_the_exact_span_and_baseline() {
+        let registry = GlyphRegistry::new();
+        registry
+            .register(
+                CP,
+                StoredPayload::glyf(vec![1]),
+                1000,
+                1,
+                GlyphLayout::default(),
+            )
+            .unwrap();
+        let entry = registry.get(CP).unwrap();
+        let base = custom_glyph_raster(CP, &entry, 10, 20, 15, RED);
+        // Cell widths 8 apart, and ascents that differ by one pixel.
+        assert_ne!(base, custom_glyph_raster(CP, &entry, 18, 20, 15, RED));
+        assert_ne!(base, custom_glyph_raster(CP, &entry, 10, 20, 16, RED));
+    }
+
+    #[test]
+    fn a_wide_glyph_needs_a_blank_next_cell_inside_the_grid() {
+        let mut row: Row<Square> = Row::new(3);
+        assert_eq!(custom_glyph_room(&row, 0, 3), 2, "next cell is empty");
+        assert_eq!(custom_glyph_room(&row, 2, 3), 1, "last column");
+
+        row[Column(1)] = Square::from_char(' ');
+        assert_eq!(custom_glyph_room(&row, 0, 3), 2, "a space is blank");
+
+        row[Column(1)] = Square::from_char('x');
+        assert_eq!(custom_glyph_room(&row, 0, 3), 1, "next cell has text");
+
+        let mut marked = Square::from_char(' ');
+        marked.insert_cell_flag(CellFlags::GRAPHEME);
+        row[Column(1)] = marked;
+        assert_eq!(custom_glyph_room(&row, 0, 3), 1, "a space with a mark");
     }
 }

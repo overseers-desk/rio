@@ -5,7 +5,7 @@ pub const DEFAULT_HINTS_ALPHABET: &str = "jfkdls;ahgurieowpq";
 
 /// Default URL/path regex pattern.
 ///
-/// Ported verbatim from ghostty's `src/config/url.zig`. Requires a regex
+/// Requires a regex
 /// engine with lookbehind support — rio uses oniguruma via the `onig`
 /// crate. Three alternations:
 ///
@@ -87,7 +87,9 @@ pub struct Hint {
     #[serde(default = "default_bool_false")]
     pub hyperlinks: bool,
 
-    /// Whether to apply post-processing to matches
+    /// Whether to trim trailing punctuation and unbalanced brackets from
+    /// regex matches. OSC 8 hyperlinks carry an explicit URI and are
+    /// never trimmed.
     #[serde(default = "default_bool_true", rename = "post-processing")]
     pub post_processing: bool,
 
@@ -401,7 +403,7 @@ mod tests {
 
         // Non-dotted (directory-like): absorbs trailing spaces+words because
         // the path could be a directory whose name contains spaces (e.g.
-        // `~/Desktop please/...`). This matches ghostty's behavior.
+        // `~/Desktop please/...`).
         assert_eq!(find_all("open ~/Desktop please"), vec!["~/Desktop please"]);
         assert_eq!(find_all("cd /tmp/foo"), vec!["/tmp/foo"]);
         assert_eq!(find_all("logs at $HOME/logs"), vec!["$HOME/logs"]);

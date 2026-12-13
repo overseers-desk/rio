@@ -20,6 +20,7 @@ use std::cmp;
 
 #[cfg(feature = "glyph")]
 pub mod glyph;
+pub mod glyph_layout;
 
 /// `Instant` for every target. std's panics on wasm32-unknown-unknown, so
 /// wasm builds use `web-time`, same API backed by `performance.now()`.
@@ -114,6 +115,30 @@ pub fn kitty_image_key(image_id: u32) -> u64 {
 #[inline]
 pub fn atlas_image_key(graphic_id: u64) -> u64 {
     (1u64 << 32) + graphic_id
+}
+
+/// Bits of an image key below the terminal namespace: the kitty u32
+/// id space plus the atlas range above it.
+const IMAGE_KEY_ROUTE_SHIFT: u32 = 33;
+
+/// Namespace an image key by the terminal (route) it belongs to. The
+/// texture store is shared by every terminal drawn in a window while
+/// kitty ids are chosen by each terminal's client and atlas ids are a
+/// per-terminal counter, so without this two tabs or splits using the
+/// same id would overwrite each other's pixels. Route 0 is the
+/// identity, which keeps single-terminal embedders on plain keys.
+#[inline]
+pub fn route_image_key(route_id: usize, key: u64) -> u64 {
+    debug_assert!(key < (1u64 << IMAGE_KEY_ROUTE_SHIFT));
+    debug_assert!((route_id as u64) < (1u64 << (64 - IMAGE_KEY_ROUTE_SHIFT)));
+    ((route_id as u64) << IMAGE_KEY_ROUTE_SHIFT)
+        | (key & ((1u64 << IMAGE_KEY_ROUTE_SHIFT) - 1))
+}
+
+/// The route a namespaced image key belongs to.
+#[inline]
+pub fn image_key_route(key: u64) -> usize {
+    (key >> IMAGE_KEY_ROUTE_SHIFT) as usize
 }
 
 /// An overlay image placement.
@@ -240,7 +265,12 @@ impl GraphicData {
             let offset = offset_y * self.width * 4;
             let row = &self.pixels[offset..offset + width * 4];
 
-            if row.chunks_exact(4).any(|pixel| pixel.last() != Some(&255)) {
+            if row
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|pixel| pixel.last() != Some(&255))
+            {
                 return false;
             }
         }
@@ -250,12 +280,7 @@ impl GraphicData {
 
     #[cfg(feature = "image")]
     pub fn from_dynamic_image(id: GraphicId, image: DynamicImage) -> Self {
-        let color_type;
-        let width;
-        let height;
-        let pixels;
-
-        match image {
+        let (color_type, width, height, pixels) = match image {
             // Sugarloaf only accepts rgba8 now
             // DynamicImage::ImageRgb8(image) => {
             //     color_type = ColorType::Rgb;
@@ -263,22 +288,24 @@ impl GraphicData {
             //     height = image.height() as usize;
             //     pixels = image.into_raw();
             // }
-            DynamicImage::ImageRgba8(image) => {
-                color_type = ColorType::Rgba;
-                width = image.width() as usize;
-                height = image.height() as usize;
-                pixels = image.into_raw();
-            }
+            DynamicImage::ImageRgba8(image) => (
+                ColorType::Rgba,
+                image.width() as usize,
+                image.height() as usize,
+                image.into_raw(),
+            ),
 
             _ => {
                 // Non-RGB image. Convert it to RGBA.
                 let image = image.into_rgba8();
-                color_type = ColorType::Rgba;
-                width = image.width() as usize;
-                height = image.height() as usize;
-                pixels = image.into_raw();
+                (
+                    ColorType::Rgba,
+                    image.width() as usize,
+                    image.height() as usize,
+                    image.into_raw(),
+                )
             }
-        }
+        };
 
         GraphicData {
             id,
@@ -521,4 +548,39 @@ fn check_opaque_region() {
 
     assert!(graphic.is_filled(0, 0, 3, 3));
     assert!(!graphic.is_filled(1, 1, 4, 4));
+}
+
+#[cfg(test)]
+mod route_key_tests {
+    use super::*;
+
+    #[test]
+    fn route_zero_is_identity() {
+        assert_eq!(route_image_key(0, kitty_image_key(7)), kitty_image_key(7));
+        assert_eq!(route_image_key(0, atlas_image_key(7)), atlas_image_key(7));
+        assert_eq!(image_key_route(kitty_image_key(u32::MAX)), 0);
+        assert_eq!(image_key_route(atlas_image_key(u32::MAX as u64)), 0);
+    }
+
+    #[test]
+    fn routes_never_collide() {
+        let a = route_image_key(1, kitty_image_key(7));
+        let b = route_image_key(2, kitty_image_key(7));
+        assert_ne!(a, b);
+        assert_ne!(
+            route_image_key(1, atlas_image_key(7)),
+            route_image_key(2, atlas_image_key(7))
+        );
+        assert_ne!(
+            route_image_key(1, kitty_image_key(u32::MAX)),
+            route_image_key(2, kitty_image_key(0))
+        );
+        assert_ne!(
+            route_image_key(1, atlas_image_key(0)),
+            route_image_key(2, kitty_image_key(0))
+        );
+        assert_eq!(image_key_route(a), 1);
+        assert_eq!(image_key_route(b), 2);
+        assert_eq!(image_key_route(route_image_key(3, atlas_image_key(9))), 3);
+    }
 }

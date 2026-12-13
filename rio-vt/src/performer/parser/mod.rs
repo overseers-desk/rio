@@ -60,7 +60,20 @@ struct OscBuffer {
     fixed: [u8; OSC_FIXED_LEN],
     fixed_len: usize,
     overflow: Vec<u8>,
+    /// The sequence outgrew [`MAX_OSC_BYTES`]: the rest is discarded
+    /// and the sequence is not dispatched.
+    overflowed: bool,
 }
+
+/// Longest OSC sequence the parser accumulates. OSC 1337 inline images
+/// arrive as one whole base64 image and OSC 52 clipboards can be large
+/// too, so the cap matches the APC one, while an unterminated `ESC ]`
+/// can no longer grow the buffer until the process is killed.
+const MAX_OSC_BYTES: usize = 64 * 1024 * 1024;
+
+/// Heap capacity kept across sequences. One large paste or image must
+/// not pin tens of megabytes for the rest of the session.
+const OSC_RETAIN_BYTES: usize = 1024 * 1024;
 
 impl Default for OscBuffer {
     fn default() -> Self {
@@ -68,6 +81,7 @@ impl Default for OscBuffer {
             fixed: [0; OSC_FIXED_LEN],
             fixed_len: 0,
             overflow: Vec::new(),
+            overflowed: false,
         }
     }
 }
@@ -84,12 +98,20 @@ impl OscBuffer {
 
     #[inline]
     fn push(&mut self, byte: u8) {
+        if self.overflowed {
+            return;
+        }
         if self.overflow.is_empty() {
             if self.fixed_len < OSC_FIXED_LEN {
                 self.fixed[self.fixed_len] = byte;
                 self.fixed_len += 1;
                 return;
             }
+        } else if self.overflow.len() >= MAX_OSC_BYTES {
+            self.overflowed = true;
+            return;
+        }
+        if self.overflow.is_empty() {
             // Spill: promote the current contents to the heap once, then
             // append. After this point, `overflow.len() >= OSC_FIXED_LEN`,
             // so the `is_empty()` check above stays false until `clear`.
@@ -105,6 +127,16 @@ impl OscBuffer {
     /// stale `fixed_len` is never read while `overflow` is non-empty).
     #[inline]
     fn extend_from_slice(&mut self, bytes: &[u8]) {
+        if self.overflowed {
+            return;
+        }
+        if self.len() + bytes.len() > MAX_OSC_BYTES {
+            // Checked before any spill so an oversized run never
+            // allocates. Storage stays where it was; `slice` keeps
+            // working on the recorded param bounds.
+            self.overflowed = true;
+            return;
+        }
         if self.overflow.is_empty() {
             let fits = OSC_FIXED_LEN - self.fixed_len;
             if bytes.len() <= fits {
@@ -131,9 +163,8 @@ impl OscBuffer {
     #[inline]
     fn clear(&mut self) {
         self.fixed_len = 0;
-        // Keep `overflow`'s capacity so a session that hits one large paste
-        // doesn't re-allocate on the next one.
-        self.overflow.clear();
+        self.overflowed = false;
+        super::clear_or_release(&mut self.overflow, OSC_RETAIN_BYTES);
     }
 }
 
@@ -777,6 +808,33 @@ impl Parser {
     /// Add OSC param separator.
     #[inline]
     fn action_osc_put_param(&mut self) {
+        if self.osc_payload_is_verbatim() {
+            self.osc_raw.push(b';');
+            return;
+        }
+        self.push_osc_param();
+    }
+
+    #[inline]
+    fn osc_payload_is_verbatim(&self) -> bool {
+        let param = |i: usize| {
+            let (start, end) = self.osc_params[i];
+            self.osc_raw.slice(start, end)
+        };
+        match self.osc_num_params {
+            1 => matches!(param(0), b"0" | b"2" | b"7"),
+            2 => match param(0) {
+                b"8" => true,
+                b"9" => param(1) != b"4",
+                _ => false,
+            },
+            3 => param(0) == b"777" && param(1) == b"notify",
+            _ => false,
+        }
+    }
+
+    #[inline]
+    fn push_osc_param(&mut self) {
         let idx = self.osc_raw.len();
 
         let param_idx = self.osc_num_params;
@@ -804,8 +862,12 @@ impl Parser {
     }
 
     fn osc_end<P: Perform>(&mut self, performer: &mut P, byte: u8) {
-        self.action_osc_put_param();
-        self.osc_dispatch(performer, byte);
+        if self.osc_raw.overflowed {
+            tracing::warn!("discarding OSC sequence over {MAX_OSC_BYTES} bytes");
+        } else {
+            self.push_osc_param();
+            self.osc_dispatch(performer, byte);
+        }
         self.osc_raw.clear();
         self.osc_num_params = 0;
     }
@@ -1011,13 +1073,14 @@ impl Parser {
         }
     }
 
-    /// Scalar transcode for wasm, where the C++-backed `simdutf` cannot
-    /// build. Same contract as the SIMD path below: each invalid maximal
-    /// subpart becomes one U+FFFD, except a lone C1 byte, which keeps its
-    /// execute semantics through decode.
-    #[cfg(target_arch = "wasm32")]
+    /// Scalar transcode. Used for every input on wasm, where the
+    /// C++-backed `simdutf` cannot build, and for short runs everywhere
+    /// else, where the out-of-line simdutf call costs more than the
+    /// decode itself. Same contract as the SIMD path below: each invalid
+    /// maximal subpart becomes one U+FFFD, except a lone C1 byte, which
+    /// keeps its execute semantics through decode.
     #[inline]
-    fn decode_codepoints(&mut self, src: &[u8]) {
+    fn decode_codepoints_scalar(&mut self, src: &[u8]) {
         self.decode_buf.clear();
         self.decode_buf.reserve(src.len());
 
@@ -1047,12 +1110,26 @@ impl Parser {
         }
     }
 
+    /// Transcode a UTF-8 byte slice into [`Self::decode_buf`] as `u32`
+    /// codepoints. SGR-dense streams produce a ground run of one glyph
+    /// between escapes, where the FFI call into simdutf costs more than
+    /// decoding in place, so short runs (and all of wasm, where simdutf
+    /// cannot build) go scalar.
+    #[inline]
+    fn decode_codepoints(&mut self, src: &[u8]) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if src.len() >= SIMD_DECODE_MIN {
+            return self.decode_codepoints_simd(src);
+        }
+        self.decode_codepoints_scalar(src)
+    }
+
     /// SIMD-transcode a UTF-8 byte slice into [`Self::decode_buf`] as `u32`
     /// codepoints, replacing each invalid UTF-8 maximal subpart with one
     /// U+FFFD inline (W3C/Unicode "Substitution of Maximal Subparts").
     #[cfg(not(target_arch = "wasm32"))]
     #[inline]
-    fn decode_codepoints(&mut self, src: &[u8]) {
+    fn decode_codepoints_simd(&mut self, src: &[u8]) {
         self.decode_buf.clear();
         // Worst case: 1 codepoint per source byte. Reserve up-front so the
         // raw pointer writes simdutf does are always in-bounds.
@@ -1259,6 +1336,10 @@ fn find_dcs_boundary(bytes: &[u8]) -> usize {
 /// growth. Chunks never split a UTF-8 sequence.
 const DECODE_CHUNK: usize = 4096;
 
+/// Runs shorter than this decode scalar instead of through simdutf.
+#[cfg(not(target_arch = "wasm32"))]
+const SIMD_DECODE_MIN: usize = 16;
+
 /// Length of the maximal valid subpart of a UTF-8 sequence starting at
 /// `p[0]`, per Unicode Table 3-7 / W3C "U+FFFD Substitution of Maximal
 /// Subparts". Each maximal subpart maps to exactly one U+FFFD when
@@ -1306,7 +1387,7 @@ fn maximal_subpart(p: &[u8]) -> usize {
 /// Length of `input` excluding any trailing valid-so-far UTF-8 sequence.
 /// Bytes that form an invalid lead (`<C2` or `>F4`) at the tail are NOT
 /// trimmed — they're left in place so the MSP-aware decode loop can
-/// replace them with U+FFFD. Mirrors ghostty's `TrimValidPartialUTF8`.
+/// replace them with U+FFFD.
 fn trim_valid_partial_utf8(input: &[u8]) -> usize {
     if input.is_empty() {
         return 0;
@@ -1545,6 +1626,42 @@ pub trait Perform {
 mod tests {
     use super::*;
 
+    /// The scalar and simdutf decoders implement the maximal-subpart /
+    /// U+FFFD / lone-C1 contract independently; with short runs routed
+    /// scalar, only inputs >= SIMD_DECODE_MIN reach the simdutf error
+    /// loop. Feed the same invalid corpus through both, below and above
+    /// the threshold, and require identical output.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn scalar_and_simd_decode_agree() {
+        let invalid_cases: &[&[u8]] = &[
+            b"\x80",                     // lone continuation (C1: keeps value)
+            b"\xBF",                     // lone continuation (non-C1: U+FFFD)
+            b"\xE2\x96",                 // truncated 3-byte sequence
+            b"\xF0\x9F\x92",             // truncated 4-byte sequence
+            b"\xC0\xAF",                 // overlong encoding
+            b"\xED\xA0\x80",             // UTF-16 surrogate
+            b"\xF5\x80\x80\x80",         // above U+10FFFF
+            b"a\xE2\x96b\x80c",          // interleaved with ASCII
+            "▀\u{45}\u{300}".as_bytes(), // valid multibyte control
+        ];
+        for case in invalid_cases {
+            for pad in [0usize, SIMD_DECODE_MIN + 4] {
+                let mut input = case.to_vec();
+                input.extend(vec![b'x'; pad]);
+
+                let mut scalar = Parser::new();
+                scalar.decode_codepoints_scalar(&input);
+                let mut simd = Parser::new();
+                simd.decode_codepoints_simd(&input);
+                assert_eq!(
+                    scalar.decode_buf, simd.decode_buf,
+                    "decoder divergence on {case:?} pad {pad}",
+                );
+            }
+        }
+    }
+
     const OSC_BYTES: &[u8] = &[
         0x1B, 0x5D, // Begin OSC
         b'2', b';', b'j', b'w', b'i', b'l', b'm', b'@', b'j', b'w', b'i', b'l', b'm',
@@ -1645,7 +1762,6 @@ mod tests {
     /// to the per-byte state machine for every chunking of the input:
     /// the same stream is fed whole, byte-at-a-time, and split at
     /// random boundaries, and all three must dispatch the same events.
-    /// (Same discipline as ghostty's "simd matches scalar" test.)
     #[test]
     fn string_state_runs_match_per_byte() {
         let big = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo=".repeat(300);
@@ -1877,6 +1993,79 @@ mod tests {
     }
 
     #[test]
+    fn parse_osc8_uri_keeps_semicolons() {
+        let uri = format!("https://x.dev/a{}", ";b".repeat(MAX_OSC_PARAMS + 1));
+        let input = format!("\x1b]8;id=1;{uri}\x1b\\").into_bytes();
+        let mut dispatcher = Dispatcher::default();
+        let mut parser = Parser::default();
+
+        parser.advance(&mut dispatcher, &input);
+
+        match &dispatcher.dispatched[0] {
+            Sequence::Osc(params, _) => {
+                assert_eq!(params.len(), 3);
+                assert_eq!(params[0], b"8");
+                assert_eq!(params[1], b"id=1");
+                assert_eq!(params[2], uri.as_bytes());
+            }
+            _ => panic!("expected osc sequence"),
+        }
+    }
+
+    #[test]
+    fn parse_osc_cwd_payloads_keep_semicolons() {
+        let path = format!("/tmp/a{}", ";b".repeat(MAX_OSC_PARAMS + 1));
+        for (prefix, n) in [("7", 2), ("9;9", 3)] {
+            let input = format!("\x1b]{prefix};{path}\x07").into_bytes();
+            let mut dispatcher = Dispatcher::default();
+            let mut parser = Parser::default();
+
+            parser.advance(&mut dispatcher, &input);
+
+            match &dispatcher.dispatched[0] {
+                Sequence::Osc(params, _) => {
+                    assert_eq!(params.len(), n, "{prefix}");
+                    assert_eq!(params[n - 1], path.as_bytes(), "{prefix}");
+                }
+                _ => panic!("expected osc sequence"),
+            }
+        }
+    }
+
+    #[test]
+    fn parse_osc_free_text_payloads_keep_semicolons() {
+        let text = format!("a{}", ";b".repeat(MAX_OSC_PARAMS + 1));
+        for (prefix, n) in [("0", 2), ("2", 2), ("9;x", 3), ("777;notify;t", 4)] {
+            let input = format!("\x1b]{prefix};{text}\x07").into_bytes();
+            let mut dispatcher = Dispatcher::default();
+            let mut parser = Parser::default();
+
+            parser.advance(&mut dispatcher, &input);
+
+            match &dispatcher.dispatched[0] {
+                Sequence::Osc(params, _) => {
+                    assert_eq!(params.len(), n, "{prefix}");
+                    assert_eq!(params[n - 1], text.as_bytes(), "{prefix}");
+                }
+                _ => panic!("expected osc sequence"),
+            }
+        }
+    }
+
+    #[test]
+    fn parse_osc9_progress_still_splits() {
+        let mut dispatcher = Dispatcher::default();
+        let mut parser = Parser::default();
+
+        parser.advance(&mut dispatcher, b"\x1b]9;4;1;50\x07");
+
+        match &dispatcher.dispatched[0] {
+            Sequence::Osc(params, _) => assert_eq!(params.len(), 4),
+            _ => panic!("expected osc sequence"),
+        }
+    }
+
+    #[test]
     fn osc_bell_terminated() {
         const INPUT: &[u8] = b"\x1b]11;ff/00/ff\x07";
         let mut dispatcher = Dispatcher::default();
@@ -1995,6 +2184,43 @@ mod tests {
             }
             _ => panic!("expected osc sequence"),
         }
+    }
+
+    #[test]
+    fn oversized_osc_is_discarded_and_parser_recovers() {
+        let mut dispatcher = Dispatcher::default();
+        let mut parser = Parser::default();
+
+        parser.advance(&mut dispatcher, b"\x1b]52;c;");
+        parser.advance(&mut dispatcher, &vec![b'a'; MAX_OSC_BYTES + 1]);
+        assert!(parser.osc_raw.overflowed);
+        parser.advance(&mut dispatcher, b"\x07");
+        assert!(
+            dispatcher.dispatched.is_empty(),
+            "{:?}",
+            dispatcher.dispatched.len()
+        );
+        assert_eq!(
+            parser.osc_raw.overflow.capacity(),
+            0,
+            "buffer must be released, not kept at the cap"
+        );
+
+        // The next sequence is dispatched normally.
+        parser.advance(&mut dispatcher, b"\x1b]2;title\x07");
+        assert_eq!(dispatcher.dispatched.len(), 1);
+        match &dispatcher.dispatched[0] {
+            Sequence::Osc(params, _) => assert_eq!(params[1], b"title"),
+            _ => panic!("expected osc sequence"),
+        }
+
+        // A large but legitimate sequence is dispatched, and its
+        // capacity is not pinned afterwards either.
+        parser.advance(&mut dispatcher, b"\x1b]52;c;");
+        parser.advance(&mut dispatcher, &vec![b'a'; 4 * 1024 * 1024]);
+        parser.advance(&mut dispatcher, b"\x07");
+        assert_eq!(dispatcher.dispatched.len(), 2);
+        assert_eq!(parser.osc_raw.overflow.capacity(), 0);
     }
 
     #[test]
@@ -2119,7 +2345,7 @@ mod tests {
         match &dispatcher.dispatched[0] {
             Sequence::Csi(params, intermediates, ignore, _) => {
                 assert_eq!(params, &[vec![38, 2, 255, 0, 255], vec![1]]);
-                assert_eq!(intermediates, &[]);
+                assert!(intermediates.is_empty());
                 assert!(!ignore);
             }
             _ => panic!("expected csi sequence"),
@@ -2250,7 +2476,7 @@ mod tests {
         assert_eq!(dispatcher.dispatched.len(), 1);
         match &dispatcher.dispatched[0] {
             Sequence::Csi(params, intermediates, ignore, c) => {
-                assert_eq!(intermediates, &[]);
+                assert!(intermediates.is_empty());
                 assert_eq!(params, &[[0; 32]]);
                 assert_eq!(c, &'x');
                 assert!(ignore);
