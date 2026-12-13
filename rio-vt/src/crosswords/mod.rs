@@ -1453,12 +1453,20 @@ impl<U: EventListener> Crosswords<U> {
             let dst = Line(row);
             self.split_wide_seam(dst, left.0, blank);
             self.split_wide_seam(dst, right.0, blank);
+            // IndexMut doesn't maintain the row hints, and the style and
+            // extras sweeps skip a row without them. A row keeps its cells
+            // outside the margins, so its hints only gain those of what it
+            // takes in: the blank, and the source row's when it has one in
+            // the region.
+            self.grid[dst].has_styles |= blank.carries_style();
             if src < region.end {
                 self.split_wide_seam(src, left.0, blank);
                 self.split_wide_seam(src, right.0, blank);
                 carry.clear();
                 carry.extend_from_slice(&self.grid[src][left..right]);
                 self.grid[dst][left..right].copy_from_slice(&carry);
+                self.grid[dst].has_styles |= self.grid[src].has_styles;
+                self.grid[dst].has_extras |= self.grid[src].has_extras;
             } else {
                 for cell in &mut self.grid[dst][left..right] {
                     *cell = blank;
@@ -1482,12 +1490,15 @@ impl<U: EventListener> Crosswords<U> {
             let dst = Line(row);
             self.split_wide_seam(dst, left.0, blank);
             self.split_wide_seam(dst, right.0, blank);
+            self.grid[dst].has_styles |= blank.carries_style();
             if src >= region.start {
                 self.split_wide_seam(src, left.0, blank);
                 self.split_wide_seam(src, right.0, blank);
                 carry.clear();
                 carry.extend_from_slice(&self.grid[src][left..right]);
                 self.grid[dst][left..right].copy_from_slice(&carry);
+                self.grid[dst].has_styles |= self.grid[src].has_styles;
+                self.grid[dst].has_extras |= self.grid[src].has_extras;
             } else {
                 for cell in &mut self.grid[dst][left..right] {
                     *cell = blank;
@@ -7219,6 +7230,90 @@ mod tests {
                 .any(|sq| !sq.is_bg_only() && cw.grid.style_of(sq).bg == green)
         });
         assert!(found, "cached row lost its style across shrink/grow");
+    }
+
+    /// A 10x4 terminal with DECLRMM's margins at columns 1-5 and the
+    /// scroll region at rows 1-2, so a scroll moves the five cells
+    /// between the margins from one of the top two rows to the other.
+    fn crosswords_with_narrowed_margins() -> Crosswords<VoidListener> {
+        use crate::performer::handler::Processor;
+        let mut cw = Crosswords::new(
+            CrosswordsSize::new(10, 4),
+            CursorShape::Block,
+            VoidListener {},
+            crate::event::WindowId::from(0),
+            0,
+            10,
+        );
+        Processor::default().advance(&mut cw, b"\x1b[?69h\x1b[1;5s\x1b[1;2r");
+        cw
+    }
+
+    #[test]
+    fn margin_scroll_carries_the_style_hint_to_its_destination() {
+        use crate::config::colors::{AnsiColor, NamedColor};
+        use crate::crosswords::style::{Style, StyleFlags};
+        use crate::performer::handler::Processor;
+
+        let bold_red = Style {
+            fg: AnsiColor::Named(NamedColor::Red),
+            flags: StyleFlags::BOLD,
+            ..Style::default()
+        };
+        // SU carries row 1's cells up to row 0, SD row 0's down to row
+        // 1. The SGR reset leaves the moved cells as the style's only
+        // holders.
+        for (bytes, to) in [
+            (&b"\x1b[2;1H\x1b[1;31mAB\x1b[0m\x1b[1S"[..], Line(0)),
+            (&b"\x1b[1;1H\x1b[1;31mAB\x1b[0m\x1b[1T"[..], Line(1)),
+        ] {
+            let mut cw = crosswords_with_narrowed_margins();
+            Processor::default().advance(&mut cw, bytes);
+            assert!(cw.grid[to].has_styles);
+
+            let mut styles = Vec::new();
+            cw.grid.resolve_row_styles(&cw.grid[to], &mut styles);
+            assert_eq!(styles[0], bold_red);
+
+            // The sweep skips rows without the hint: it must find the
+            // moved cells and keep their style.
+            cw.grid.reclaim_styles();
+            cw.grid.resolve_row_styles(&cw.grid[to], &mut styles);
+            assert_eq!(styles[0], bold_red);
+        }
+
+        // A blank in a colour only the style table holds carries a
+        // style id of its own, so the row it fills is flagged too.
+        let mut cw = crosswords_with_narrowed_margins();
+        cw.terminal_attribute(Attr::Background(AnsiColor::Named(NamedColor::DimRed)));
+        Processor::default().advance(&mut cw, b"\x1b[1S");
+        assert!(cw.grid[Line(1)].has_styles);
+    }
+
+    #[test]
+    fn margin_scroll_carries_the_extras_hint_to_its_destination() {
+        use crate::performer::handler::Processor;
+
+        for (bytes, to) in [
+            (
+                &b"\x1b[2;1H\x1b]8;;https://example.com\x07AB\x1b]8;;\x07\x1b[1S"[..],
+                Line(0),
+            ),
+            (
+                &b"\x1b[1;1H\x1b]8;;https://example.com\x07AB\x1b]8;;\x07\x1b[1T"[..],
+                Line(1),
+            ),
+        ] {
+            let mut cw = crosswords_with_narrowed_margins();
+            Processor::default().advance(&mut cw, bytes);
+            assert!(cw.grid[to].has_extras);
+
+            // The sweep skips rows without the hint: it must find the
+            // moved link and keep its slot.
+            cw.grid.reclaim_extras();
+            let uri = cw.cell_hyperlink(to, Column(0)).map(|h| h.uri().to_owned());
+            assert_eq!(uri.as_deref(), Some("https://example.com"));
+        }
     }
 
     #[test]
